@@ -70,10 +70,8 @@ analyzer cannot check these, so review does:
    timeout were ten times longer.
 3. **Don't assert that nothing happened straight after an action that wakes a worker.**
    Wait until the worker has reacted, then assert.
-4. **Show a regression test failing before claiming it catches the bug.** Put the bug
-   back, run the test, check it fails for that reason, and say in the PR what was
-   injected. A `Category=Integration` test also needs a positive control: make the
-   helper that reaches hardware throw, and check the test goes red.
+4. **A `Category=Integration` test needs a positive control.** Make the helper that
+   reaches hardware throw, and check the test goes red.
 
 A project that cannot comply yet sets `PeripheryBanWallClockInTests` to `false` in its
 `.csproj` with a comment saying why. A test file whose subject is timing itself carries
