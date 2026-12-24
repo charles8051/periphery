@@ -30,6 +30,10 @@ user combine Periphery with components whose licenses conflict with the AGPL. RJ
 `Periphery.Serial.Rjcp` uses, is one. The others are inference runtimes an application may use beside Periphery. A new
 dependency with a conflicting license needs an entry there first.
 
+*Amended 2026-12-24:* the list also covers Avalonia, which `Periphery.Camera.Avalonia` and the desktop apps use. Avalonia
+is MIT, but its calendar and autocomplete controls come from the Silverlight Toolkit under the Ms-PL. The FSF considers
+the Ms-PL incompatible with the GPL family.
+
 **D3. A commercial license stays available.** This needs one copyright holder, or a written grant from each contributor.
 GPL, LGPL and AGPL code from other projects is still not accepted, although the AGPL alone would allow some of it.
 Existing documents that forbid GPL code because of PolyForm keep that rule for this reason.
