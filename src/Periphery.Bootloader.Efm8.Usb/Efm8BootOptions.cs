@@ -8,7 +8,7 @@ namespace Periphery.Bootloader.Efm8.Usb;
 /// <summary>
 /// The EFM8 part's flash region map: page size and address bounds. End addresses are exclusive, because on some
 /// parts the byte there is a flash lock byte. <see cref="Ub1"/> is the EFM8 Universal Bee 1 (e.g. EFM8UB10F16G,
-/// the Treehopper part). Its USB bootloader starts at 0x3A00, inside the first region, and the map does not exclude it.
+/// the Treehopper part). Its USB bootloader occupies 0x3A00-0x3FFF, and an image with data there is refused.
 /// </summary>
 public enum Efm8FlashMap
 {
@@ -18,7 +18,7 @@ public enum Efm8FlashMap
     Bb2,
     /// <summary>EFM8 Sleepy Bee 2: one region 0x0000-0xF7FF, 1024-byte pages.</summary>
     Sb2,
-    /// <summary>EFM8 Universal Bee 1: 0x0000-0x3DFF (512B) + 0xF800-0xFBBF (64B).</summary>
+    /// <summary>EFM8 Universal Bee 1: 0x0000-0x3A00 (512B) + 0xF800-0xFBBF (64B).</summary>
     Ub1,
 }
 

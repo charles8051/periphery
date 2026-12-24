@@ -42,7 +42,7 @@ public static class Efm8BootloaderUploader
     // A monotonic per-upload tag stamped on every line, so concurrent uploads (FlashAllAsync flashes
     // several boards at once) can be demuxed in one interleaved log. BeginScope is not an option here:
     // the Periphery sink discards scopes (SinkLogger.BeginScope returns null), so the id must ride the
-    // message itself. Wraps to stay short; collision across a wrap is cosmetic (log attribution only).
+    // message itself.
     private static int _uploadSeq;
 
     /// <summary>
@@ -139,7 +139,7 @@ public static class Efm8BootloaderUploader
         var records = Efm8Protocol.ParseRecords(bootRecords);
         int totalBytes = bootRecords.Length;
         int bytesSent = 0;
-        int upload = Interlocked.Increment(ref _uploadSeq) & 0xFFFF;
+        int upload = Interlocked.Increment(ref _uploadSeq);
 
         logger.LogInformation(
             "EFM8 upload #{Upload}: starting, {TotalRecords} records ({TotalBytes} bytes).",

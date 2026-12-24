@@ -33,19 +33,22 @@ Each map lists writable regions. The end address is exclusive.
 
 | Map | Start | End | Page size |
 |---|---|---|---|
-| `Ub1`, `Bb2` | `0x0000` | `0x3DFF` | 512 |
+| `Bb2` | `0x0000` | `0x3DFF` | 512 |
+| | `0xF800` | `0xFBBF` | 64 |
+| `Ub1` | `0x0000` | `0x3A00` | 512 |
 | | `0xF800` | `0xFBBF` | 64 |
 | `Sb2` | `0x0000` | `0xF7FF` | 1024 |
 | `Default` | `0x0000` | `0xFBFF` | 512 |
 
-The byte at an end address is never written. On some parts it is a flash lock byte: the EFM8BB2 reference manual puts the
+The byte at an end address is never written as part of that region. On some parts it is a flash lock byte: the EFM8BB2 reference manual puts the
 data lock byte at `0xFBBF` and the code lock byte at `0xFBFF`. Writing one can lock the part permanently.
 
 `Start` and `Top` in the options narrow every region. `Start` is inclusive and `Top` is exclusive. Image bytes outside
 the narrowed regions are ignored.
 
-**The maps do not keep an image out of the bootloader.** The EFM8UB1's USB bootloader starts at `0x3A00`, inside the
-first `Ub1` region. The caller must check that an image for that part ends below `0x3A00`.
+**The EFM8UB1 bootloader.** The part's USB bootloader occupies `0x3A00`-`0x3FFF` and rejects writes there. A flash that
+reached it would fail partway and leave the board with no application. If a `Ub1` image has data in that range, within
+`Start` and `Top`, every method that takes the image throws `Efm8BootFormatException`.
 
 ## A flash stream (`FromImage`, `FromIntelHex`)
 

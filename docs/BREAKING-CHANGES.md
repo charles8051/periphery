@@ -18,7 +18,10 @@ product means offering that product's source under the AGPL, or buying a commerc
 companies that ship closed-source products, which PolyForm allowed for free. Versions already published keep the
 PolyForm license.
 
-### 2. `Efm8BootRecordGenerator` rejects two inputs it used to accept
+### 2. `Efm8BootRecordGenerator` rejects three inputs it used to accept
+
+An EFM8UB1 image with data in `0x3A00`-`0x3FFF` throws `Efm8BootFormatException`. The bootloader occupies that range and
+rejects writes there, so the flash used to fail partway.
 
 `VerifyOnly` throws `ArgumentException` when the image has no data in the selected flash regions. It used to return a
 stream that checked nothing. A bank outside 0 to 255 throws `ArgumentOutOfRangeException`. It used to be truncated.

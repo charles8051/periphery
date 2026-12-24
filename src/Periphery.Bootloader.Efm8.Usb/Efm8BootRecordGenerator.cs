@@ -23,9 +23,8 @@ namespace Periphery.Bootloader.Efm8.Usb;
 /// parts it is a flash lock byte, and writing it can lock the part permanently.</description></item>
 /// </list>
 /// <para>
-/// <b>The flash maps do not keep an image out of the bootloader.</b> The EFM8UB1's USB bootloader starts
-/// at <c>0x3A00</c>, inside the first <see cref="Efm8FlashMap.Ub1"/> region. The caller must check that
-/// an image for that part ends below <c>0x3A00</c>.
+/// An EFM8UB1 image with data in <c>0x3A00</c>-<c>0x3FFF</c> is refused. The part's USB bootloader occupies that
+/// range and rejects writes to it, so the flash would fail partway and leave the board with no application.
 /// </para>
 /// </remarks>
 public static class Efm8BootRecordGenerator
@@ -49,10 +48,16 @@ public static class Efm8BootRecordGenerator
     private const int HeaderSize = 3;
     private const int AddressSize = 2;
 
+    // The UB1's USB bootloader fills the top 1.5 KB of its 16 KB of code flash.
+    private const int Ub1BootloaderStart = 0x3A00;
+    private const int Ub1BootloaderEnd = 0x4000;
+
     private static readonly ImmutableArray<FlashRegion> DefaultRegions = [new(0x0000, 0xFBFF, 512)];
     private static readonly ImmutableArray<FlashRegion> Sb2Regions = [new(0x0000, 0xF7FF, 1024)];
-    private static readonly ImmutableArray<FlashRegion> Ub1Regions =
+    private static readonly ImmutableArray<FlashRegion> Bb2Regions =
         [new(0x0000, 0x3DFF, 512), new(0xF800, 0xFBBF, 64)];
+    private static readonly ImmutableArray<FlashRegion> Ub1Regions =
+        [new(0x0000, Ub1BootloaderStart, 512), new(0xF800, 0xFBBF, 64)];
 
     /// <summary>Parses Intel HEX text and builds the stream that flashes it. See <see cref="FromImage"/>.</summary>
     /// <param name="hexText">The Intel HEX text.</param>
@@ -74,14 +79,16 @@ public static class Efm8BootRecordGenerator
     /// permanently disable bootloader writes.
     /// </para>
     /// <para>
-    /// Image bytes outside the flash map are ignored, and so are bytes below
-    /// <see cref="Efm8BootOptions.Start"/> or at or above <see cref="Efm8BootOptions.Top"/>. The map does
-    /// not protect the bootloader: for an EFM8UB1, check that the image ends below <c>0x3A00</c>.
+    /// Image bytes outside the flash map, or outside the start and top bounds, are ignored, except where
+    /// the part's bootloader is. Those are refused.
     /// </para>
     /// </remarks>
     /// <param name="image">The firmware image. An empty image gives a stream that writes nothing.</param>
     /// <param name="options">The part's flash map and the record options.</param>
     /// <returns>The boot-record stream.</returns>
+    /// <exception cref="Efm8BootFormatException">
+    /// The image has selected data in flash the part's bootloader occupies.
+    /// </exception>
     /// <exception cref="ArgumentOutOfRangeException">The map, erase mode or bank is not valid.</exception>
     public static byte[] FromImage(IntelHexImage image, Efm8BootOptions options)
     {
@@ -122,6 +129,9 @@ public static class Efm8BootRecordGenerator
     /// <exception cref="ArgumentException">
     /// The image has no data in the selected regions. The stream would have no Verify record, so it
     /// would report a match without checking anything.
+    /// </exception>
+    /// <exception cref="Efm8BootFormatException">
+    /// The image has selected data in flash the part's bootloader occupies.
     /// </exception>
     /// <exception cref="ArgumentOutOfRangeException">The map or bank is not valid.</exception>
     public static byte[] VerifyOnly(IntelHexImage image, Efm8BootOptions options)
@@ -206,12 +216,15 @@ public static class Efm8BootRecordGenerator
     {
         Efm8FlashMap.Default => DefaultRegions,
         Efm8FlashMap.Sb2 => Sb2Regions,
-        Efm8FlashMap.Ub1 or Efm8FlashMap.Bb2 => Ub1Regions,
+        Efm8FlashMap.Bb2 => Bb2Regions,
+        Efm8FlashMap.Ub1 => Ub1Regions,
         _ => throw new ArgumentOutOfRangeException(nameof(map), map, "Unknown EFM8 flash map."),
     };
 
     private static ImmutableArray<FlashSpan> PopulatedSpans(IntelHexImage image, Efm8BootOptions options)
     {
+        RejectBootloaderData(image, options);
+
         var spans = ImmutableArray.CreateBuilder<FlashSpan>();
         foreach (var region in RegionsOf(options.Map))
         {
@@ -231,6 +244,20 @@ public static class Efm8BootRecordGenerator
         }
 
         return spans.ToImmutable();
+    }
+
+    private static void RejectBootloaderData(IntelHexImage image, Efm8BootOptions options)
+    {
+        if (options.Map != Efm8FlashMap.Ub1)
+            return;
+
+        var overlap = image.Slice(
+            Math.Max(Ub1BootloaderStart, options.Start), Math.Min(Ub1BootloaderEnd, options.Top));
+        if (!overlap.IsEmpty)
+            throw new Efm8BootFormatException(
+                $"The image has data at 0x{overlap.MinAddress:X4}, in the flash the EFM8UB1 bootloader occupies "
+                + $"(0x{Ub1BootloaderStart:X4}-0x{Ub1BootloaderEnd - 1:X4}). The application must end below "
+                + $"0x{Ub1BootloaderStart:X4}.");
     }
 
     private static (ImmutableArray<FlashSpan> Spans, byte? ResetByte) HoldBackResetByte(
