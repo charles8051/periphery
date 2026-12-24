@@ -65,22 +65,9 @@ The `0x3DFF` figure would be right for a one-page (~512 B) UART/SMBus bootloader
 which is not what a UB1 carries. That leaves **26 bytes** free before this change.
 
 > [!WARNING]
-> **`hex2boot -m ub1` currently assumes the wrong ceiling.** The same `0x3DFF`
-> error is mirrored in `src/Periphery.Bootloader.Efm8.Usb/Efm8BootOptions.cs`
-> (`Efm8FlashMap.Ub1`), where it drives real behaviour rather than documentation -
-> tracked as [#100](https://github.com/charles8051/periphery/issues/100).
->
-> Today's image tops at `0x398E`, comfortably under **both** ceilings, so a `.tfi`
-> produced now is safe. But the guard is not doing its job: **an image that grows
-> past `0x3A00` would be silently accepted** and produce a bootload record that
-> writes into the factory bootloader's own flash region, bricking the board.
->
-> Until `#100` lands: **check the top address against `0x3A00` before running
-> `hex2boot -m ub1`** - do not rely on the tool to catch it. The build output above
-> prints the figure you need.
->
-> Note the `treehopper-flash` CLI consumes the `.hex` directly and does **not** go
-> through `hex2boot`, so it is unaffected.
+> **Silicon Labs' `hex2boot -m ub1` assumes the wrong ceiling (`0x3DFF`).** It accepts an image that grows past
+> `0x3A00`. The bootloader then rejects the write and the flash fails partway. Check the top address against
+> `0x3A00` before using that tool. `Efm8BootRecordGenerator`, which `treehopper-flash` uses, refuses such an image.
 
 Enabling the watchdog made the image **smaller**, as expected: it removes the
 WDT-disable routine, its `LCALL`, and the now-orphaned `?C?ULCMP` helper (which
@@ -166,7 +153,7 @@ flash size a property of the source, not of the checkout location.
 
 **The only reliable check is to compute the real top address from the actual
 `build/Treehopper.hex` records** — the ceiling guard exists precisely because
-`hex2boot -m ub1` (and its C# mirror, `Efm8FlashMap.Ub1`, [#100](https://github.com/charles8051/periphery/issues/100))
+`hex2boot -m ub1`
 won't catch an over-ceiling image on its own, and `code=` will always carry
 the two absolute `SERIALNUMBER_*` segments regardless of checkout path. This
 version validates the whole record (checksum, structure, a terminating EOF)

@@ -13,14 +13,6 @@ namespace Periphery.Bootloader.Efm8.Usb;
 /// parse a boot-record stream into frames, split a frame into output-report chunks,
 /// and classify a reply byte. Exhaustively unit-testable with hand-built byte arrays.
 /// </summary>
-/// <remarks>
-/// Protocol facts confirmed against the SiLabs references (both verified, in
-/// agreement): <c>efm8load.py:39-64,140-145</c>
-/// (<c>SIZE_OUT = 64</c>, <c>SIZE_IN = 4</c>, the <c>'$'</c>/length framing, the
-/// 64-byte chunked write), <c>hex2boot.py:72-107</c> (the
-/// record encoders that produce the <c>.efm8</c>), and the upstream C# loader
-/// <c>treehopper-sdk/NET/API/Treehopper.Firmware/FirmwareUpdateDevice.cs:17-18,67-74,105-116</c>.
-/// </remarks>
 public static class Efm8Protocol
 {
     /// <summary>Frame start byte <c>'$'</c> (0x24). Every record begins with it.</summary>
@@ -31,14 +23,13 @@ public static class Efm8Protocol
 
     /// <summary>
     /// Host-to-device output report payload size, excluding the report ID byte.
-    /// A frame is written in chunks of at most this many bytes
-    /// (<c>efm8load.py</c> <c>SIZE_OUT = 64</c>).
+    /// A frame is written in chunks of at most this many bytes.
     /// </summary>
     public const int OutputReportSize = 64;
 
     /// <summary>
-    /// Device-to-host input report payload size, excluding the report ID byte
-    /// (<c>efm8load.py</c> <c>SIZE_IN = 4</c>). The reply status is its first byte.
+    /// Device-to-host input report payload size, excluding the report ID byte.
+    /// The reply status is its first byte.
     /// </summary>
     public const int InputReportSize = 4;
 
@@ -48,7 +39,7 @@ public static class Efm8Protocol
     /// <paramref name="bootRecords"/>, not a copy.
     /// </summary>
     /// <param name="bootRecords">
-    /// The raw bytes of a hex2boot-produced <c>.efm8</c>/<c>.tfi</c> file.
+    /// The raw bytes of a <c>.efm8</c>/<c>.tfi</c> file.
     /// </param>
     /// <returns>The records, in stream order.</returns>
     /// <exception cref="Efm8BootFormatException">
@@ -101,8 +92,7 @@ public static class Efm8Protocol
 
     /// <summary>
     /// Splits a frame into successive output-report chunks of at most
-    /// <paramref name="reportSize"/> bytes (default <see cref="OutputReportSize"/>),
-    /// mirroring <c>efm8load.py</c>'s <c>write()</c> loop (<c>efm8load.py:61-64</c>).
+    /// <paramref name="reportSize"/> bytes (default <see cref="OutputReportSize"/>).
     /// The final chunk is short when the frame length is not a multiple of the
     /// report size. Each returned segment is a slice, not a copy.
     /// </summary>
@@ -114,11 +104,9 @@ public static class Efm8Protocol
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(reportSize);
 
         var chunks = new List<ReadOnlyMemory<byte>>();
-        for (int offset = 0; offset < frame.Length; offset += reportSize)
-        {
-            int len = Math.Min(reportSize, frame.Length - offset);
-            chunks.Add(frame.Slice(offset, len));
-        }
+        for (var rest = frame; !rest.IsEmpty; rest = rest[chunks[^1].Length..])
+            chunks.Add(rest[..Math.Min(reportSize, rest.Length)]);
+
         return chunks;
     }
 

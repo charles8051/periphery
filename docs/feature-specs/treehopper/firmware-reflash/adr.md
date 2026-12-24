@@ -269,3 +269,29 @@ over the re-enumerated board. The board package stays board-only on both sides o
 never both the thing being parked and the thing doing the flashing. See the consumer's parking-seam
 documentation for the release/borrow/resume sequence, which is tracked in that
 consumer's own repository until the feature-spec lands.
+
+---
+
+## Decision 14 — The boot-record generator is implemented from a behavior spec, not ported (supersedes the port in Decision 11)
+
+**Decision.** `Efm8BootRecordGenerator`, the send-and-check loop in `Efm8BootloaderUploader` and
+`Efm8Protocol.ChunkFrame` were rewritten from [boot-records.md](../../firmware-flashing/efm8/boot-records.md). The spec
+is now the authority for their behavior. The rest of Decision 11 stands: generation is in-house and pure.
+
+**Why.** Decision 11 made the generator a line-by-line port of a Silicon Labs tool. Silicon Labs' license forbids
+sublicensing and limits use to systems that contain its products. Ported code would carry those limits into this
+library.
+
+**How.** The implementer had the spec, the public types and the existing tests. The old generator, the two loops and the
+references to the original scripts were removed from its copy, which had no git history. The spec's author had read the
+original scripts and the port, and kept the spec to the record format, device facts and required behavior.
+
+**Behavior changes.**
+- `VerifyOnly` throws `ArgumentException` when the image has no data in the selected regions. The port returned a stream
+  with no Verify record, which would report a match without checking anything.
+- A bank outside 0 to 255 throws `ArgumentOutOfRangeException`.
+- An EFM8UB1 image with data in `0x3A00`-`0x3FFF` throws `Efm8BootFormatException`. The bootloader occupies that range and
+  rejects writes to it, so the port's stream failed partway through the flash (#52).
+
+**Evidence.** The port and the rewrite were run on the same 20,000 generated images and option sets.
+Before the EFM8UB1 limit was added, every flash stream was identical. The only `VerifyOnly` differences were the empty check described above. The byte-for-byte fixture test is unchanged and passes.

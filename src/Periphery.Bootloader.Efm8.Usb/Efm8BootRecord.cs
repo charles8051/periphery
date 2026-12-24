@@ -6,15 +6,14 @@ using System;
 namespace Periphery.Bootloader.Efm8.Usb;
 
 /// <summary>
-/// One parsed boot-record frame from a hex2boot-produced <c>.efm8</c>/<c>.tfi</c>
+/// One parsed boot-record frame from a <c>.efm8</c>/<c>.tfi</c>
 /// stream: the start byte <c>'$'</c> (0x24), a one-byte length, the command byte,
 /// and its payload. An immutable view over a slice of the source buffer — no copy.
 /// </summary>
 /// <remarks>
 /// The frame is replayed to the device verbatim. This type never constructs or
 /// mutates a frame; the device-bricking guarantees (reset-vector written last,
-/// no Lock <c>0x35</c> record) live in <c>hex2boot</c> upstream, not here.
-/// See <c>hex2boot.py:72-107</c> for the record encoders.
+/// no Lock <c>0x35</c> record) come from <see cref="Efm8BootRecordGenerator"/>, not from here.
 /// </remarks>
 public readonly struct Efm8BootRecord
 {

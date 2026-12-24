@@ -17,7 +17,7 @@ namespace Periphery.Treehopper.Firmware;
 /// is a thin composition over the shared, watcher-driven
 /// <see cref="BootloaderEntryOrchestrator"/>: a <see cref="TreehopperBootloaderEntry"/> reboots the
 /// board into its USB-HID bootloader, the orchestration waits for the EFM8 bootloader to
-/// re-enumerate and applies the safety gate, a flash callback replays a hex2boot-produced
+/// re-enumerate and applies the safety gate, a flash callback replays a
 /// boot-record file over the generic <see cref="Efm8BootloaderUploader"/>, and the orchestration
 /// then optionally waits for the application to return.
 /// </summary>
@@ -38,7 +38,7 @@ namespace Periphery.Treehopper.Firmware;
 /// <b>Input.</b> <see cref="ReflashFromFileAsync(TreehopperBoard, string, Efm8FlashConfirmation, TreehopperReflashOptions?, IProgress{Efm8UploadProgress}?, CancellationToken)"/>
 /// takes a firmware file and infers the format from its extension, <em>verifying it against the
 /// content</em> (brick-guard): a <c>.hex</c> Intel HEX image is converted to boot records in-process
-/// (via <see cref="Efm8BootRecordGenerator"/>, no external <c>hex2boot</c>), and a
+/// (via <see cref="Efm8BootRecordGenerator"/>), and a
 /// <c>.tfi</c>/<c>.efm8</c> boot-record stream is replayed as-is. The lower-level
 /// <see cref="ReflashAsync(TreehopperBoard, Stream, Efm8FlashConfirmation, TreehopperReflashOptions?, IProgress{Efm8UploadProgress}?, CancellationToken)"/>
 /// takes a boot-record stream directly and validates it parses BEFORE the board is rebooted. The
@@ -76,7 +76,7 @@ public static class TreehopperFirmwareUpdate
     /// </summary>
     /// <param name="board">An open board. Disposed by this method.</param>
     /// <param name="bootRecords">
-    /// A hex2boot-produced <c>.efm8</c>/<c>.tfi</c> stream (e.g. <c>File.OpenRead(path)</c>). Read
+    /// A <c>.efm8</c>/<c>.tfi</c> stream (e.g. <c>File.OpenRead(path)</c>). Read
     /// fully into memory before the board reboots.
     /// </param>
     /// <param name="confirmation">

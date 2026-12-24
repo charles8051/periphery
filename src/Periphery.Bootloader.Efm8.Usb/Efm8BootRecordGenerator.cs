@@ -1,422 +1,381 @@
 // Copyright 2026 Charles Lee
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
-//
-// Ported to C# and modified from Silicon Labs' hex2boot 1.10,
-// Copyright (c) 2015 by Silicon Laboratories Inc. See THIRD-PARTY-NOTICES.md.
 
-using System;
-using System.Collections.Generic;
-using System.Linq;
+using System.Buffers.Binary;
+using System.Collections.Immutable;
 using Periphery.Firmware;
 
 namespace Periphery.Bootloader.Efm8.Usb;
 
 /// <summary>
-/// Converts an Intel HEX firmware image into an EFM8 factory-bootloader (AN945)
-/// boot-record stream — the host-side equivalent of SiLabs' <c>hex2boot</c>, in
-/// pure C#. The output is the same <c>$</c>-framed byte stream that
-/// <see cref="Efm8Protocol.ParseRecords"/> consumes and
-/// <see cref="Efm8BootloaderUploader"/> replays, so the build -> flash pipeline
-/// needs no external tool (ADR: supersedes the reflash ADR's "input must come from
-/// hex2boot" decision).
+/// Turns a firmware image into the boot-record stream the EFM8 factory bootloader accepts, or into a
+/// stream that only checks what a device already holds. Pure: the same input gives the same bytes.
 /// </summary>
 /// <remarks>
-/// <para>A faithful port of <c>hex2boot.py</c> (the recovered, byte-verified SiLabs
-/// source), pure and total per ADR-0052: same image + options -> same bytes, no IO,
-/// no clock. Validated byte-for-byte against real <c>hex2boot</c> output (see the
-/// golden-file test).</para>
-/// <para><b>Brick-safety (preserved from hex2boot, do not change):</b></para>
+/// <para>Three rules reduce the risk of losing a board:</para>
 /// <list type="bullet">
-/// <item><b>Reset-vector written last.</b> When targeting bank 0 from address 0
-/// (the app), the byte at address 0 is blanked to 0xFF for the main write+verify
-/// pass and the real reset-vector byte is emitted as the <em>final</em> Write
-/// before RunApp. An interrupted flash therefore leaves address 0 = 0xFF, so the
-/// bootloader keeps control instead of jumping into a half-written app.</item>
-/// <item><b>No Lock record by default.</b> <see cref="Efm8BootOptions.Lock"/>
-/// defaults to <see langword="null"/>; a Lock (0x35) can permanently disable
-/// bootloader writes / debug access.</item>
-/// <item><b>Region map honored.</b> Writes stay within the part's app region; the
-/// reserved bootloader region at the top of flash is never targeted.</item>
+/// <item><description>The first byte of the reset vector is written last, after every region has
+/// verified. If the flash is interrupted, that byte is still erased and the bootloader stays in
+/// control.</description></item>
+/// <item><description>No Lock record is sent unless the options ask for one. A lock can permanently
+/// disable bootloader writes.</description></item>
+/// <item><description>The byte at a flash region's end address is never written or verified. On some
+/// parts it is a flash lock byte, and writing it can lock the part permanently.</description></item>
 /// </list>
+/// <para>
+/// An EFM8UB1 image with data in <c>0x3A00</c>-<c>0x3FFF</c> is refused. The part's USB bootloader occupies that
+/// range and rejects writes to it, so the flash would fail partway and leave the board with no application.
+/// </para>
 /// </remarks>
 public static class Efm8BootRecordGenerator
 {
-    /// <summary>
-    /// Parses <paramref name="hexText"/> and converts it to a boot-record stream
-    /// (see <see cref="FromImage"/>).
-    /// </summary>
-    /// <exception cref="IntelHexFormatException">The HEX is malformed.</exception>
+    /// <summary>Command byte of a Setup record, which unlocks flash access and selects the bank.</summary>
+    public const byte SetupCommand = 0x31;
+
+    /// <summary>Command byte of a Verify record, which checks a CRC over an address range.</summary>
+    public const byte VerifyCommand = 0x34;
+
+    private const byte IdentifyCommand = 0x30;
+    private const byte EraseCommand = 0x32;
+    private const byte WriteCommand = 0x33;
+    private const byte LockCommand = 0x35;
+    private const byte RunAppCommand = 0x36;
+
+    private const ushort FlashKeys = 0xA5F1;
+    private const ushort RunApplication = 0x0000;
+    private const byte Erased = 0xFF;
+    private const int MaxDataPerRecord = 128;
+    private const int HeaderSize = 3;
+    private const int AddressSize = 2;
+
+    // The UB1's USB bootloader fills the top 1.5 KB of its 16 KB of code flash.
+    private const int Ub1BootloaderStart = 0x3A00;
+    private const int Ub1BootloaderEnd = 0x4000;
+
+    private static readonly ImmutableArray<FlashRegion> DefaultRegions = [new(0x0000, 0xFBFF, 512)];
+    private static readonly ImmutableArray<FlashRegion> Sb2Regions = [new(0x0000, 0xF7FF, 1024)];
+    private static readonly ImmutableArray<FlashRegion> Bb2Regions =
+        [new(0x0000, 0x3DFF, 512), new(0xF800, 0xFBBF, 64)];
+    private static readonly ImmutableArray<FlashRegion> Ub1Regions =
+        [new(0x0000, Ub1BootloaderStart, 512), new(0xF800, 0xFBBF, 64)];
+
+    /// <summary>Parses Intel HEX text and builds the stream that flashes it. See <see cref="FromImage"/>.</summary>
+    /// <param name="hexText">The Intel HEX text.</param>
+    /// <param name="options">The part's flash map and the record options.</param>
+    /// <returns>The boot-record stream.</returns>
+    /// <exception cref="IntelHexFormatException"><paramref name="hexText"/> is not well-formed.</exception>
     public static byte[] FromIntelHex(string hexText, Efm8BootOptions options)
         => FromImage(IntelHexImage.Parse(hexText), options);
 
-    /// <summary>The Verify (<c>0x34</c>) record's command byte — public so a caller can tell a
-    /// verify-record rejection apart from any other failure in an <see cref="Efm8UploadResult"/>
-    /// (e.g. <see cref="VerifyOnly"/>'s stream has exactly one, and a caller building a
-    /// verify-outcome type of its own keys off <c>FailedCommand == VerifyCommand</c> for "content
-    /// mismatch" versus "something else went wrong").</summary>
-    public const byte VerifyCommand = 0x34;
-
-    /// <summary>The Setup (<c>0x31</c>) record's command byte — public for the same disambiguation
-    /// reason as <see cref="VerifyCommand"/>.</summary>
-    public const byte SetupCommand = 0x31;
-
-    /// <summary>
-    /// Converts an already-parsed <paramref name="image"/> to a boot-record stream:
-    /// optional Identify records, a Setup record, the per-region erase/write/verify
-    /// records, the failsafe reset-vector write, an optional Lock, and (unless
-    /// <see cref="Efm8BootOptions.Wait"/>) a final RunApp.
-    /// </summary>
+    /// <summary>Builds the stream that flashes an image.</summary>
+    /// <remarks>
+    /// <para>
+    /// When the bank and start address are both 0, the byte at address 0 is sent as <c>0xFF</c> at
+    /// first, and the Verify record expects <c>0xFF</c> there. The real byte goes out in its own Write
+    /// after every region has verified. An interrupted flash therefore leaves the bootloader in control.
+    /// </para>
+    /// <para>
+    /// A Lock record is sent only if <see cref="Efm8BootOptions.Lock"/> is set, because a lock can
+    /// permanently disable bootloader writes.
+    /// </para>
+    /// <para>
+    /// Image bytes outside the flash map, or outside the start and top bounds, are ignored, except where
+    /// the part's bootloader is. Those are refused.
+    /// </para>
+    /// </remarks>
+    /// <param name="image">The firmware image. An empty image gives a stream that writes nothing.</param>
+    /// <param name="options">The part's flash map and the record options.</param>
+    /// <returns>The boot-record stream.</returns>
+    /// <exception cref="Efm8BootFormatException">
+    /// The image has selected data in flash the part's bootloader occupies.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException">The map, erase mode or bank is not valid.</exception>
     public static byte[] FromImage(IntelHexImage image, Efm8BootOptions options)
     {
         ArgumentNullException.ThrowIfNull(image);
+        ArgumentNullException.ThrowIfNull(options);
 
-        var output = new List<byte>();
-        bool failsafe = options.Bank == 0 && options.Start == 0;
+        var (spans, resetByte) = HoldBackResetByte(PopulatedSpans(image, options), options);
 
-        foreach (ushort id in options.IdsOrEmpty)
-            WriteIdentify(output, id);
-
-        WriteSetup(output, options.Bank);
-
-        // Hold back the reset-vector byte: blank address 0 to 0xFF for the main pass
-        // so a partial flash can never present a valid-looking reset vector.
-        byte resetVector = image.Get(0);
-        bool holdReset = failsafe && resetVector != 0xFF;
-        IntelHexImage working = holdReset ? image.With(0, 0xFF) : image;
-
-        foreach (var (start, stop, page) in GetRegions(options.Start, options.Top, options.Map))
-            EmitRegion(output, working.Slice(start, stop), page, options.Erase);
-
-        // ...and write the real reset vector last, after every other byte is verified.
-        if (holdReset)
-            WriteWrite(output, 0, stackalloc byte[] { resetVector });
-
-        if (options.Lock is ushort lockByte)
-            WriteLock(output, lockByte);
-
-        if (!options.Wait)
-            WriteRunApp(output);
-
-        return output.ToArray();
+        return Concat(
+        [
+            .. options.IdsOrEmpty.Select(id => Record(IdentifyCommand, id)),
+            Setup(options.Bank),
+            .. spans.SelectMany(span => (IEnumerable<byte[]>)[.. DataRecords(span, options.Erase), Verify(span)]),
+            .. resetByte is { } reset ? [Record(WriteCommand, 0x0000, [reset])] : Array.Empty<byte[]>(),
+            .. options.Lock is { } lockValue ? [Record(LockCommand, lockValue)] : Array.Empty<byte[]>(),
+            .. options.Wait ? Array.Empty<byte[]>() : [RunAppOnly()],
+        ]);
     }
 
     /// <summary>
-    /// Builds a <b>read-only</b> boot-record stream: a Setup record, then one Verify record per
-    /// region computed over <paramref name="image"/> using the same region/page/CRC-chunking walk
-    /// <see cref="FromImage"/> uses for a real flash's own Verify records (see the failsafe caveat
-    /// below for the one case they intentionally diverge). Emits no Identify, Erase, Write, Lock,
-    /// <b>or RunApp</b> record — nothing in the stream can modify flash, regardless of the
-    /// erase-and-reflash confirmation the generic uploader still requires to replay it (that gate is
-    /// a property of the uploader, not of this stream's content).
+    /// Builds a stream that checks whether a device holds an image, without changing the device. It
+    /// contains one Setup record, then one Verify record per region that has image data.
     /// </summary>
     /// <remarks>
     /// <para>
-    /// The point is independent confirmation of what is <em>already on the device</em>, without a
-    /// reflash: replay this against a board's bootloader and each Verify record's Acknowledge/
-    /// non-Acknowledge reply says whether that region's current flash content matches
-    /// <paramref name="image"/>, byte for byte, as authoritatively as the bootloader's own CRC check
-    /// can say it. That is the same check a real flash's own embedded Verify record already relies
-    /// on (<c>Efm8HidProgrammer.FlashAsync</c> marks its result <c>verified: false</c> precisely
-    /// because that in-session check is not treated as independent proof) — a <em>separate</em>,
-    /// later bootloader session built from this method is the independent check that flash's own
-    /// result explicitly declines to claim.
+    /// The CRC covers the image as given, with the real byte at address 0, because that is what a
+    /// finished flash leaves on the device.
     /// </para>
     /// <para>
-    /// <b>Checks the true final image, not FromImage's transiently-blanked failsafe pass.</b> When
-    /// <paramref name="image"/>'s address 0 is non-<c>0xFF</c> and the failsafe applies (bank 0,
-    /// start 0 — see <see cref="FromImage"/>), a real flash's <em>embedded</em> Verify record
-    /// intentionally covers address 0 blanked to <c>0xFF</c>, because the real reset vector is
-    /// withheld until a separate Write record after that Verify succeeds. A board a completed flash
-    /// actually leaves behind holds the <em>real</em> byte at address 0, not the blanked one — this
-    /// method's whole job is confirming that completed, final state, so it verifies
-    /// <paramref name="image"/> exactly as given, unmodified. Its CRC therefore differs from
-    /// <see cref="FromImage"/>'s embedded Verify record whenever the failsafe would have applied to
-    /// a flash of the same image; the two are legitimately different checks, not a bug in either.
-    /// </para>
-    /// <para>
-    /// <b>No RunApp on purpose.</b> <see cref="Efm8BootloaderUploader"/> stops replaying at the
-    /// first non-Acknowledge reply, so a stream that ended <c>[..., Verify, RunApp]</c> would never
-    /// reach RunApp on a genuine mismatch (a non-Acknowledge Verify reply) — stranding the board in
-    /// the bootloader exactly when the check finds something wrong. Leaving the bootloader is the
-    /// caller's job, unconditionally, via a separate <see cref="RunAppOnly"/> transfer sent
-    /// regardless of whether the verify matched (see <c>TreehopperFirmwareUpdate.VerifyFromFileAsync</c>).
+    /// There is no RunApp record. The uploader stops at the first rejected record, so after a mismatch
+    /// a trailing RunApp would never be sent and the board would stay in the bootloader. Send
+    /// <see cref="RunAppOnly"/> separately, whatever the result.
     /// </para>
     /// </remarks>
+    /// <param name="image">The image the device should hold.</param>
+    /// <param name="options">The part's flash map, bank and address bounds.</param>
+    /// <returns>The boot-record stream.</returns>
+    /// <exception cref="ArgumentException">
+    /// The image has no data in the selected regions. The stream would have no Verify record, so it
+    /// would report a match without checking anything.
+    /// </exception>
+    /// <exception cref="Efm8BootFormatException">
+    /// The image has selected data in flash the part's bootloader occupies.
+    /// </exception>
+    /// <exception cref="ArgumentOutOfRangeException">The map or bank is not valid.</exception>
     public static byte[] VerifyOnly(IntelHexImage image, Efm8BootOptions options)
     {
         ArgumentNullException.ThrowIfNull(image);
-        // An empty image yields zero Verify records - just the Setup record, which any board
-        // acknowledges trivially - so the upload would report Success without having checked a
-        // single byte of flash. A vacuous "match" is worse than an error here: this method's whole
-        // purpose is an honest answer about device content.
-        if (image.IsEmpty)
+        ArgumentNullException.ThrowIfNull(options);
+
+        var spans = PopulatedSpans(image, options);
+        if (spans.IsEmpty)
             throw new ArgumentException(
-                "Cannot verify an empty image: a stream with no Verify record would report a trivial "
-                + "match without checking any flash content.", nameof(image));
+                "The image has no data in the selected flash regions, so there is nothing to verify.",
+                nameof(image));
 
-        var output = new List<byte>();
-        WriteSetup(output, options.Bank);
-
-        foreach (var (start, stop, page) in GetRegions(options.Start, options.Top, options.Map))
-            EmitVerifyOnlyRegion(output, image.Slice(start, stop), page);
-
-        return output.ToArray();
+        return Concat([Setup(options.Bank), .. spans.Select(Verify)]);
     }
 
     /// <summary>
-    /// A one-record boot-record stream containing only RunApp: resets the device and runs whatever
-    /// application is currently in flash. Used to unconditionally leave the bootloader after a
-    /// <see cref="VerifyOnly"/> check — see that method's remarks for why leaving must be a separate
-    /// transfer rather than trailing the verify stream itself.
-    /// </summary>
-    public static byte[] RunAppOnly()
-    {
-        var output = new List<byte>();
-        WriteRunApp(output);
-        return output.ToArray();
-    }
-
-    /// <summary>The Erase (<c>0x32</c>) record's command byte.</summary>
-    private const byte EraseCommand = 0x32;
-
-    /// <summary>The Write (<c>0x33</c>) record's command byte.</summary>
-    private const byte WriteCommand = 0x33;
-
-    /// <summary>
-    /// Builds a read-only verify-only stream (see <see cref="VerifyOnly"/>) directly from an
-    /// already-built flash blob — e.g. the exact bytes <see cref="FromImage"/> produced and a caller
-    /// just replayed against a device — for a caller that has those bytes but not the original
-    /// source <see cref="IntelHexImage"/> (see <see cref="VerifyOnly"/> for that path).
+    /// Builds a <see cref="VerifyOnly"/> stream from a flash stream, for a caller that does not have the
+    /// original image.
     /// </summary>
     /// <remarks>
-    /// <b>Reconstructs the true final image; does NOT replay the blob's own embedded Verify
-    /// record(s).</b> An earlier revision of this method did exactly that — extracted the Setup and
-    /// Verify records already present in the blob — which is wrong whenever <see cref="FromImage"/>'s
-    /// reset-vector failsafe applied (bank 0, start 0, a non-<c>0xFF</c> reset vector — true of every
-    /// real firmware image, since <c>0xFF</c> is erased flash, never a valid reset vector). That
-    /// embedded Verify record intentionally covers the reset vector blanked to <c>0xFF</c>, computed
-    /// <em>before</em> the real byte is written in a separate, later Write record (see
-    /// <see cref="FromImage"/>'s remarks); replaying it literally checks a state the device is never
-    /// actually left in, so every automatic verification would report a permanent, spurious mismatch.
-    /// Instead, this method replays every record in stream order into a fresh byte map — a later
-    /// Write at an address already seen correctly overrides an earlier one, and a data-less Erase
-    /// (<see cref="Efm8EraseMode.Separate"/>'s erase-then-write pair; <see cref="Efm8BootOptions.Ub1"/>'s
-    /// default <see cref="Efm8EraseMode.WithData"/> never emits one) resets its <em>whole page</em>
-    /// back to erased flash (<c>0xFF</c>), discarding whatever an earlier record in the stream wrote
-    /// there — exactly as flashing the device itself applied these records in order — and hands that
-    /// reconstructed, TRUE final image to <see cref="VerifyOnly"/>: the same path a caller holding the
-    /// original source image takes.
+    /// The Verify records in the flash stream are not reused. They expect the temporary <c>0xFF</c> at
+    /// address 0, so they would reject a correctly flashed device. Instead, the Erase and Write records
+    /// are replayed in order to work out what the device holds at the end.
     /// </remarks>
-    /// <exception cref="Efm8BootFormatException"><paramref name="flashBlob"/> is not a well-formed boot-record stream.</exception>
-    /// <exception cref="ArgumentException"><paramref name="flashBlob"/> contains no Write data — nothing to independently check (delegated to <see cref="VerifyOnly"/>'s own empty-image guard).</exception>
+    /// <param name="flashBlob">The flash stream.</param>
+    /// <param name="options">The part's flash map, bank and address bounds.</param>
+    /// <returns>The boot-record stream.</returns>
+    /// <exception cref="Efm8BootFormatException"><paramref name="flashBlob"/> is malformed.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">
+    /// An Erase record without data has an address outside the flash map, so its page size is unknown.
+    /// </exception>
+    /// <exception cref="ArgumentException">The stream leaves no data to verify.</exception>
     public static byte[] VerifyOnlyFromBlob(ReadOnlyMemory<byte> flashBlob, Efm8BootOptions options)
     {
-        var records = Efm8Protocol.ParseRecords(flashBlob);
-        var bytes = new Dictionary<int, byte>();
-        foreach (var record in records)
-        {
-            if (record.Command != WriteCommand && record.Command != EraseCommand)
-                continue;
-            var span = record.Frame.Span;
-            int addr = (span[3] << 8) | span[4];
-            int dataLength = span.Length - 5;
+        ArgumentNullException.ThrowIfNull(options);
 
-            if (record.Command == EraseCommand && dataLength == 0)
-            {
-                // A data-less Erase (Efm8EraseMode.Separate) resets its whole page to erased flash,
-                // not just the address byte the record names - remove anything an earlier record in
-                // this stream wrote there, so a write-then-erase-then-later-write sequence for the
-                // same page doesn't leave the earlier write's stale bytes in the reconstruction.
-                int page = PageFor(addr, options.Map);
-                int pageStart = (addr / page) * page;
-                for (int a = pageStart; a < pageStart + page; a++)
-                    bytes.Remove(a);
-                continue;
-            }
-
-            // Write, and a data-carrying Erase (Efm8EraseMode.WithData - Ub1's default, and the only
-            // mode that reaches here with data) share the same
-            // [$][len][cmd][addrHi][addrLo][data...] shape.
-            for (int i = 0; i < dataLength; i++)
-                bytes[addr + i] = span[5 + i];
-        }
-
-        return VerifyOnly(IntelHexImage.FromBytes(bytes.Select(kv => (kv.Key, kv.Value))), options);
-    }
-
-    // Which page size covers `address` in `map` - the boot-record wire format carries no length for
-    // a data-less Erase, so VerifyOnlyFromBlob looks it up the same way EmitRegion's own erase/write
-    // split does, from the region table both already share.
-    private static int PageFor(int address, Efm8FlashMap map)
-    {
-        foreach (var (start, stop, page) in RegionsFor(map))
-            if (address >= start && address <= stop)
-                return page;
-        throw new ArgumentOutOfRangeException(
-            nameof(address), address, $"Address 0x{address:X4} is outside every region of the {map} flash map.");
-    }
-
-    // mem2boot(): emit erase/write records for one region's sub-image, then a Verify
-    // over [minaddr, maxaddr] with the CRC accumulated across the written bytes.
-    private static void EmitRegion(List<byte> output, IntelHexImage image, int page, Efm8EraseMode erase)
-    {
-        if (image.IsEmpty) return;
-
-        foreach (var (addr, data, crc, isLast) in WalkRegionChunks(image, page))
-        {
-            bool atPageBoundary = addr % page == 0;
-            if (erase == Efm8EraseMode.None || !atPageBoundary)
-            {
-                WriteWrite(output, addr, data);
-            }
-            else if (erase == Efm8EraseMode.Separate)
-            {
-                WriteErase(output, addr, ReadOnlySpan<byte>.Empty);
-                WriteWrite(output, addr, data);
-            }
-            else // WithData: erase the page and write its data in one record
-            {
-                WriteErase(output, addr, data);
-            }
-
-            if (isLast)
-                WriteVerify(output, (image.MinAddress / page) * page, image.MaxAddress, crc);
-        }
-    }
-
-    // Emits only the Verify record a real flash of this region would end with — no Erase/Write.
-    // Walks the identical chunk sequence EmitRegion's write pass does (same shared enumerator), so a
-    // verify's CRC is never computed a different way than a real flash's own Verify record would
-    // compute it: this checks "does the device match a flash of this image," not "does the device
-    // match whatever a second, independently-written CRC pass happens to produce."
-    private static void EmitVerifyOnlyRegion(List<byte> output, IntelHexImage image, int page)
-    {
-        if (image.IsEmpty) return;
-
-        (int Addr, byte[] Data, ushort Crc, bool IsLast) last = default;
-        foreach (var chunk in WalkRegionChunks(image, page))
-            last = chunk;
-
-        WriteVerify(output, (image.MinAddress / page) * page, image.MaxAddress, last.Crc);
-    }
-
-    // The one CRC/chunking walk both EmitRegion and EmitVerifyOnlyRegion fold over: round the first
-    // byte down to a page boundary, then step through in Math.Min(128, page)-sized chunks to
-    // maxAddr, accumulating CRC-16/XMODEM across every chunk in order. Yields each chunk's address,
-    // bytes, and running CRC so far, flagging the last chunk (where the running CRC is the region's
-    // final Verify CRC).
-    private static IEnumerable<(int Addr, byte[] Data, ushort Crc, bool IsLast)> WalkRegionChunks(
-        IntelHexImage image, int page)
-    {
-        ushort crc = 0;
-        int minAddr = (image.MinAddress / page) * page;
-        int maxAddr = image.MaxAddress;
-        int recSize = Math.Min(128, page);
-
-        for (int addr = minAddr; addr <= maxAddr; addr += recSize)
-        {
-            int size = Math.Min(recSize, maxAddr - addr + 1);
-            byte[] data = image.ToBinary(addr, size);
-            crc = Crc16Xmodem(data, crc);
-            yield return (addr, data, crc, addr + recSize > maxAddr);
-        }
-    }
-
-    // get_regions(): the part map clipped to [org, top], yielding (start, stop, page)
-    // for each region that overlaps. Stop is inclusive here (it bounds the slice).
-    private static IEnumerable<(int Start, int Stop, int Page)> GetRegions(int org, int top, Efm8FlashMap map)
-    {
-        foreach (var (start, stop, page) in RegionsFor(map))
-        {
-            int lo = Math.Max(org, start);
-            int hi = Math.Min(top, stop);
-            if (lo < hi)
-                yield return (lo, hi, page);
-        }
-    }
-
-    private static (int Start, int Stop, int Page)[] RegionsFor(Efm8FlashMap map) => map switch
-    {
-        // ub1 and bb2 share the same map in hex2boot.
-        Efm8FlashMap.Ub1 or Efm8FlashMap.Bb2 =>
-            [(0x0000, 0x3DFF, 512), (0xF800, 0xFBBF, 64)],
-        Efm8FlashMap.Sb2 =>
-            [(0x0000, 0xF7FF, 1024)],
-        _ =>
-            [(0x0000, 0xFBFF, 512)],
-    };
-
-    // ── Record encoders (frame: '$', length, command, big-endian payload) ──
-    // length = count of bytes after it = command(1) + payload.
-
-    private static void WriteIdentify(List<byte> o, ushort blid)
-    {
-        o.Add((byte)'$'); o.Add(3); o.Add(0x30);
-        AddU16(o, blid);
-    }
-
-    private static void WriteSetup(List<byte> o, int bank)
-    {
-        o.Add((byte)'$'); o.Add(4); o.Add(SetupCommand);
-        AddU16(o, 0xA5F1);          // flash keys
-        o.Add((byte)bank);
-    }
-
-    private static void WriteErase(List<byte> o, int addr, ReadOnlySpan<byte> data)
-    {
-        o.Add((byte)'$'); o.Add((byte)(3 + data.Length)); o.Add(0x32);
-        AddU16(o, (ushort)addr);
-        foreach (byte b in data) o.Add(b);
-    }
-
-    private static void WriteWrite(List<byte> o, int addr, ReadOnlySpan<byte> data)
-    {
-        o.Add((byte)'$'); o.Add((byte)(3 + data.Length)); o.Add(0x33);
-        AddU16(o, (ushort)addr);
-        foreach (byte b in data) o.Add(b);
-    }
-
-    private static void WriteVerify(List<byte> o, int org, int end, ushort crc)
-    {
-        o.Add((byte)'$'); o.Add(7); o.Add(VerifyCommand);
-        AddU16(o, (ushort)org);
-        AddU16(o, (ushort)end);
-        AddU16(o, crc);
-    }
-
-    private static void WriteLock(List<byte> o, ushort lockByte)
-    {
-        o.Add((byte)'$'); o.Add(3); o.Add(0x35);
-        AddU16(o, lockByte);
-    }
-
-    private static void WriteRunApp(List<byte> o)
-    {
-        o.Add((byte)'$'); o.Add(3); o.Add(0x36);
-        AddU16(o, 0x0000);          // option 0 = run the application
-    }
-
-    private static void AddU16(List<byte> o, ushort value)
-    {
-        o.Add((byte)(value >> 8));   // big-endian
-        o.Add((byte)(value & 0xFF));
+        return VerifyOnly(ReplayFlash(flashBlob, RegionsOf(options.Map)), options);
     }
 
     /// <summary>
-    /// CRC-16/XMODEM (poly 0x1021, init 0x0000, no reflection, no final xor) — the
-    /// algorithm the bootloader's Verify (0x34) record carries, matching
-    /// <c>hex2boot</c>'s <c>crc16</c>. <paramref name="seed"/> chains the running CRC
-    /// across a region's write chunks.
+    /// Builds a stream with a single RunApp record, which makes the board leave the bootloader and start
+    /// its application.
     /// </summary>
+    /// <returns>The boot-record stream.</returns>
+    public static byte[] RunAppOnly() => Record(RunAppCommand, RunApplication);
+
+    /// <summary>
+    /// Computes the CRC-16/XMODEM the bootloader uses: polynomial <c>0x1021</c>, no reflection, no
+    /// final XOR.
+    /// </summary>
+    /// <param name="data">The bytes to cover.</param>
+    /// <param name="seed">The initial value. Pass an earlier result to continue it over more data.</param>
+    /// <returns>The CRC.</returns>
     public static ushort Crc16Xmodem(ReadOnlySpan<byte> data, ushort seed = 0)
     {
-        ushort crc = seed;
-        foreach (byte b in data)
+        const int polynomial = 0x1021;
+
+        int crc = seed;
+        foreach (byte value in data)
         {
-            crc ^= (ushort)(b << 8);
-            for (int i = 0; i < 8; i++)
-                crc = (crc & 0x8000) != 0 ? (ushort)((crc << 1) ^ 0x1021) : (ushort)(crc << 1);
+            crc ^= value << 8;
+            for (int bit = 0; bit < 8; bit++)
+                crc = (crc & 0x8000) != 0 ? (crc << 1) ^ polynomial : crc << 1;
         }
-        return crc;
+
+        return unchecked((ushort)crc);
     }
+
+    /// <summary>A writable address range. <c>End</c> is exclusive, because the byte there can be a lock byte.</summary>
+    private readonly record struct FlashRegion(int Start, int End, int PageSize)
+    {
+        public bool Contains(int address) => address >= Start && address < End;
+
+        public int PageStart(int address) => address - (address - Start) % PageSize;
+    }
+
+    /// <summary>The contiguous bytes to put in one region, starting on a page boundary.</summary>
+    private readonly record struct FlashSpan(int Address, byte[] Data, int PageSize);
+
+    private static ImmutableArray<FlashRegion> RegionsOf(Efm8FlashMap map) => map switch
+    {
+        Efm8FlashMap.Default => DefaultRegions,
+        Efm8FlashMap.Sb2 => Sb2Regions,
+        Efm8FlashMap.Bb2 => Bb2Regions,
+        Efm8FlashMap.Ub1 => Ub1Regions,
+        _ => throw new ArgumentOutOfRangeException(nameof(map), map, "Unknown EFM8 flash map."),
+    };
+
+    private static ImmutableArray<FlashSpan> PopulatedSpans(IntelHexImage image, Efm8BootOptions options)
+    {
+        RejectBootloaderData(image, options);
+
+        var spans = ImmutableArray.CreateBuilder<FlashSpan>();
+        foreach (var region in RegionsOf(options.Map))
+        {
+            var populated = image.Slice(
+                Math.Max(region.Start, options.Start), Math.Min(region.End, options.Top));
+            if (populated.IsEmpty)
+                continue;
+
+            // Not ToBinary: it fills gaps with the image's own padding value, which may not be 0xFF.
+            int address = region.PageStart(populated.MinAddress);
+            var data = new byte[populated.MaxAddress - address + 1];
+            Array.Fill(data, Erased);
+            foreach (int populatedAddress in populated.Addresses)
+                data[populatedAddress - address] = populated.Get(populatedAddress);
+
+            spans.Add(new FlashSpan(address, data, region.PageSize));
+        }
+
+        return spans.ToImmutable();
+    }
+
+    private static void RejectBootloaderData(IntelHexImage image, Efm8BootOptions options)
+    {
+        if (options.Map != Efm8FlashMap.Ub1)
+            return;
+
+        var overlap = image.Slice(
+            Math.Max(Ub1BootloaderStart, options.Start), Math.Min(Ub1BootloaderEnd, options.Top));
+        if (!overlap.IsEmpty)
+            throw new Efm8BootFormatException(
+                $"The image has data at 0x{overlap.MinAddress:X4}, in the flash the EFM8UB1 bootloader occupies "
+                + $"(0x{Ub1BootloaderStart:X4}-0x{Ub1BootloaderEnd - 1:X4}). The application must end below "
+                + $"0x{Ub1BootloaderStart:X4}.");
+    }
+
+    private static (ImmutableArray<FlashSpan> Spans, byte? ResetByte) HoldBackResetByte(
+        ImmutableArray<FlashSpan> spans, Efm8BootOptions options)
+    {
+        // A negative Start narrows nothing, so it needs the same protection as 0.
+        bool applies = options is { Bank: 0, Start: <= 0 }
+            && !spans.IsEmpty
+            && spans[0].Address == 0
+            && spans[0].Data[0] != Erased;
+        if (!applies)
+            return (spans, null);
+
+        var first = spans[0];
+        return (spans.SetItem(0, first with { Data = [Erased, .. first.Data.AsSpan(1)] }), first.Data[0]);
+    }
+
+    private static IEnumerable<byte[]> DataRecords(FlashSpan span, Efm8EraseMode erase)
+    {
+        int recordSize = Math.Min(MaxDataPerRecord, span.PageSize);
+        for (int offset = 0; offset < span.Data.Length; offset += recordSize)
+        {
+            int address = span.Address + offset;
+            var data = span.Data.AsSpan(offset, Math.Min(recordSize, span.Data.Length - offset)).ToArray();
+
+            if (offset % span.PageSize != 0)
+            {
+                yield return Record(WriteCommand, address, data);
+                continue;
+            }
+
+            switch (erase)
+            {
+                case Efm8EraseMode.WithData:
+                    yield return Record(EraseCommand, address, data);
+                    break;
+                case Efm8EraseMode.Separate:
+                    yield return Record(EraseCommand, address);
+                    yield return Record(WriteCommand, address, data);
+                    break;
+                case Efm8EraseMode.None:
+                    yield return Record(WriteCommand, address, data);
+                    break;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(erase), erase, "Unknown EFM8 erase mode.");
+            }
+        }
+    }
+
+    private static IntelHexImage ReplayFlash(ReadOnlyMemory<byte> stream, ImmutableArray<FlashRegion> regions)
+    {
+        var flash = new Dictionary<int, byte>();
+        foreach (var record in Efm8Protocol.ParseRecords(stream))
+        {
+            if (record.Command is not (EraseCommand or WriteCommand))
+                continue;
+
+            var payload = record.Frame.Span[HeaderSize..];
+            if (payload.Length < AddressSize)
+                throw new Efm8BootFormatException(
+                    $"Malformed boot record {record.Index}: command 0x{record.Command:X2} needs a 16-bit address.");
+
+            int address = BinaryPrimitives.ReadUInt16BigEndian(payload);
+            var data = payload[AddressSize..];
+
+            if (record.Command == EraseCommand && data.IsEmpty)
+            {
+                var region = RegionHolding(address, regions);
+                int pageStart = region.PageStart(address);
+                for (int i = 0; i < region.PageSize; i++)
+                    flash.Remove(pageStart + i);
+            }
+
+            for (int i = 0; i < data.Length; i++)
+                flash[address + i] = data[i];
+        }
+
+        return IntelHexImage.FromBytes(flash.Select(entry => (entry.Key, entry.Value)));
+    }
+
+    private static FlashRegion RegionHolding(int address, ImmutableArray<FlashRegion> regions)
+    {
+        foreach (var region in regions)
+            if (region.Contains(address))
+                return region;
+
+        throw new ArgumentOutOfRangeException(
+            nameof(address), $"0x{address:X4}", "The erase address is in no region of the flash map.");
+    }
+
+    private static byte[] Setup(int bank)
+    {
+        // A truncated bank could select bank 0 after the reset-byte protection was skipped for it.
+        if (bank is < byte.MinValue or > byte.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(bank), bank, "The flash bank must fit in one byte.");
+
+        return Record(SetupCommand, FlashKeys, [(byte)bank]);
+    }
+
+    private static byte[] Verify(FlashSpan span)
+    {
+        Span<byte> lastAndCrc = stackalloc byte[4];
+        BinaryPrimitives.WriteUInt16BigEndian(lastAndCrc, (ushort)(span.Address + span.Data.Length - 1));
+        BinaryPrimitives.WriteUInt16BigEndian(lastAndCrc[2..], Crc16Xmodem(span.Data));
+        return Record(VerifyCommand, span.Address, lastAndCrc);
+    }
+
+    /// <summary>Frames one record. Every command's payload starts with a 16-bit value.</summary>
+    private static byte[] Record(byte command, int leadingValue, ReadOnlySpan<byte> rest = default)
+    {
+        var frame = new byte[HeaderSize + AddressSize + rest.Length];
+        frame[0] = Efm8Protocol.StartByte;
+        frame[1] = checked((byte)(frame.Length - 2));
+        frame[2] = command;
+        BinaryPrimitives.WriteUInt16BigEndian(frame.AsSpan(HeaderSize), checked((ushort)leadingValue));
+        rest.CopyTo(frame.AsSpan(HeaderSize + AddressSize));
+        return frame;
+    }
+
+    private static byte[] Concat(IEnumerable<byte[]> records) => records.SelectMany(record => record).ToArray();
 }
