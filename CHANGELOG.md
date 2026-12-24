@@ -5,6 +5,11 @@ All notable changes to Periphery are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+- **The linking exception covers Avalonia** (ADR-0095). Avalonia includes Ms-PL code, which conflicts with the AGPL. `LICENSE-EXCEPTION.md` now lets anyone convey Periphery combined with it.
+
 ## 6.0.0-alpha.1 - 2026-12-23
 
 ### Added
