@@ -1,5 +1,11 @@
 // Copyright 2026 Charles Lee
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+//
+// The upload loop follows the Treehopper SDK's FirmwareUpdateDevice.cs,
+// Copyright (c) 2017 Treehopper Electronics, LLC (MIT), and Silicon Labs' efm8load.py,
+// Copyright (c) 2015 by Silicon Laboratories Inc. All rights reserved.
+// http://developer.silabs.com/legal/version/v11/Silicon_Labs_Software_License_Agreement.txt
+// See THIRD-PARTY-NOTICES.md.
 
 using System;
 using System.Collections.Immutable;

@@ -1,5 +1,8 @@
 // Copyright 2026 Charles Lee
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+//
+// Ported to C# and modified from Silicon Labs' hex2boot 1.10,
+// Copyright (c) 2015 by Silicon Laboratories Inc. See THIRD-PARTY-NOTICES.md.
 
 using System;
 using System.Collections.Generic;

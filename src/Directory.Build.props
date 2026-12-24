@@ -95,6 +95,7 @@
   <ItemGroup>
     <None Include="$(MSBuildThisFileDirectory)../icon.png" Pack="true" PackagePath="\" />
     <None Include="$(MSBuildThisFileDirectory)../LICENSE.md" Pack="true" PackagePath="\" />
+    <None Include="$(MSBuildThisFileDirectory)../THIRD-PARTY-NOTICES.md" Pack="true" PackagePath="\" />
     <!-- Include, not Update, and the ordering is why. Directory.Build.props is
          imported before the SDK computes its default None glob, so at this point
          no item exists for a project-local README and an Update would match

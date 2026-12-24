@@ -142,3 +142,5 @@ employee-count and revenue thresholds the licence sets.
 
 [LICENSE.md](https://github.com/charles8051/periphery/blob/main/LICENSE.md) is the authoritative statement of the terms. This paragraph
 points at it and is not a summary of it.
+
+Third-party material is listed in [THIRD-PARTY-NOTICES.md](https://github.com/charles8051/periphery/blob/main/THIRD-PARTY-NOTICES.md).
