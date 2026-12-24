@@ -254,26 +254,33 @@ jobs:
   # btvirt Bluetooth controllers). It runs natively so it can reach /dev. This is
   # the only workflow that runs it: push and PR CI never touch the rig.
   #
-  # Tag pushes only. The rig is powered on demand, so power it on before pushing a
-  # release tag. Until its runner picks the job up, every release job waits in
-  # the queue, and GitHub cancels a job that waits more than 24 hours.
+  # OPTIONAL, off by default. The suite runs on a tag push only when the repository
+  # variable DEVICE_TESTS is `true`:
+  #   gh variable set DEVICE_TESTS --repo charles8051/periphery --body true
+  # Set it only while a `periphery-devices` runner is online. Until a runner picks
+  # the job up, every release job waits in the queue, and GitHub cancels a job that
+  # waits more than 24 hours.
   #
   # The job builds and runs the tagged commit's code on a persistent host. Only
   # the admin role can create, move or delete a v* tag: the repository's
   # `release-tags` ruleset enforces that. This file cannot, because the tagged
   # commit supplies it. Write access reaching the rig by other routes is #352.
   #
-  # On workflow_dispatch it runs on a hosted runner, skips every step and
-  # succeeds, the same way release-notes does: a skipped job would skip the
-  # dispatch path in release-binaries, and a dispatch must not need the rig.
+  # When it is off, and on workflow_dispatch, it runs on a hosted runner, skips
+  # every test step and succeeds with a notice. It is not skipped with a job-level
+  # `if`: a skipped job would skip every job that needs it, including `publish`.
   device-tests:
     needs: [release-notes]
-    runs-on: ${{ fromJSON(github.event_name == 'push' && '["self-hosted","linux","x64","periphery-devices"]' || '["ubuntu-latest"]') }}
+    runs-on: ${{ fromJSON(github.event_name == 'push' && vars.DEVICE_TESTS == 'true' && '["self-hosted","linux","x64","periphery-devices"]' || '["ubuntu-latest"]') }}
     env:
       PERIPHERY_LINUX_DEVICE_TESTS: "1"
     steps:
+      - name: Report that the device tests are off
+        if: github.event_name == 'push' && vars.DEVICE_TESTS != 'true'
+        run: echo "::notice::Device tests did not run. The DEVICE_TESTS repository variable is not true."
+
       - uses: actions/checkout@v6
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && vars.DEVICE_TESTS == 'true'
         with:
           fetch-depth: 0  # MinVer needs full history.
           # The rig is persistent, so no token is left in its .git/config.
@@ -289,7 +296,7 @@ jobs:
         # UVC webcam, and it is deliberately NOT checked: CI must not depend on
         # hardware a person has to plug in, and the tests that need it are
         # excluded from this job by Fixture!=PhysicalWebcam below (#277).
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && vars.DEVICE_TESTS == 'true'
         run: |
           ls -l /dev/video10
           ls -l /dev/video20
@@ -298,11 +305,11 @@ jobs:
           lsusb | grep -q "0627:0001" && echo "QEMU USB HID present"
 
       - name: Restore
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && vars.DEVICE_TESTS == 'true'
         run: dotnet restore Periphery.slnx
 
       - name: Build
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && vars.DEVICE_TESTS == 'true'
         run: dotnet build Periphery.slnx --configuration Release --no-restore -p:PeripheryLocalFeedDisable=true
 
       - name: Test (device integration)
@@ -311,11 +318,11 @@ jobs:
         # must not block a release. Everything else here is a synthesized fixture (#277).
         # Run them deliberately instead:
         #   dotnet test Periphery.slnx --filter "Fixture=PhysicalWebcam"
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && vars.DEVICE_TESTS == 'true'
         run: dotnet test Periphery.slnx --configuration Release --no-build --filter "Category=Integration&Fixture!=PhysicalWebcam" --blame-hang-timeout 5m --blame-crash --logger "trx;LogFileName=test-devices.trx"
 
       - name: Upload test results
-        if: always() && github.event_name == 'push'
+        if: always() && github.event_name == 'push' && vars.DEVICE_TESTS == 'true'
         # Diagnostic only — an upload failure (e.g. the account-wide artifact
         # storage quota) must not fail the job. This job gates `publish`, so a
         # failure here turns a fully green test run into a blocked release.
