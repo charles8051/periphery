@@ -37,10 +37,11 @@ GitHub Actions (`publish.yml`) will automatically:
    if any `PublicAPI.Unshipped.txt` has lines. Every other job waits on this check. Commit the fix, delete the tag
    (`git tag -d v3.2.0 && git push origin :refs/tags/v3.2.0`) and tag again.
 2. Gate the release on Linux and Windows unit-test jobs — Release build,
-   `--filter "Category!=Integration"` — and on `device-tests`, which runs the
-   `Category=Integration` suite on the Linux device rig. **Power the rig on before
-   pushing the tag.** Every release job waits for it, and GitHub cancels a job that
-   waits more than 24 hours.
+   `--filter "Category!=Integration"`. `device-tests` also runs the
+   `Category=Integration` suite on the Linux device rig, but only when the repository
+   variable `DEVICE_TESTS` is `true`. It is off by default, and then the job passes with
+   a notice and no device test runs. Turn it on only while the rig's runner is online:
+   every release job waits for it, and GitHub cancels a job that waits more than 24 hours.
 3. Rebuild non-incrementally so every assembly comes from the tagged commit, then pack
    those exact outputs. A completeness gate asserts every `IsPackable` project in
    `Periphery.slnx` produced a `.nupkg` — a partial family fails the release.

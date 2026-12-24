@@ -5,7 +5,7 @@ All notable changes to Periphery are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 6.0.0-alpha.1 - 2026-12-23
 
 ### Added
 - **`Periphery.DebugProbe.StLink`: flash an STM32 through an ST-Link** (ADR-0094). It opens an ST-Link's debug function over `Periphery.Usb`, enters SWD, and identifies the target from its debug registers. It then runs the vendor's CMSIS-Pack flash algorithm in target RAM, rewriting only the sectors an image changes and keeping every byte the image does not cover. It refuses a part off its allowlist, a part with read protection above level 0, and any write outside main flash, all before the core is halted, and it never writes option bytes. The allowlist holds the STM32G431 and STM32G441 (DEV_ID `0x468`), with `STM32G43x-4x_128.FLM` from `Open-CMSIS-Pack/STM32G4xx_DFP` v2.2.0. Its provider is probe-identified, so FlashAnything lists the probe and flashes it only on an explicit `flashany flash --target`, never by autoflash. Verified on a NUCLEO-G431KB through its STLINK-V3E: a test image wrote, verified and ran, and the board's original firmware was flashed back byte for byte. The package is not packed for release (ADR-0094 D8).

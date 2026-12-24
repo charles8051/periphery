@@ -507,7 +507,8 @@ everywhere except the device rigs. `Fixture` traits further split rig tests by w
 physical hardware they need.
 
 **Remaining gaps:**
-- No device rig runs on push or PR. The Linux rig runs only for a release, and the
+- No device rig runs on push or PR. The Linux rig runs only for a release, and
+  only when `DEVICE_TESTS` is `true`. The
   macOS rig is not yet provisioned. Windows has no rig.
 - `net8.0` assets are compiled but never executed; the test projects are `net10.0`-only
   ([ADR-0069](adr/0069-restore-net8-tfm-untested.md)).
@@ -699,12 +700,13 @@ dotnet test --collect:"XPlat Code Coverage"
 - Triggers on semver tags (`v0.1.0`, `v1.0.0`, `v1.7.0-alpha.2`, …)
 - `test-linux` + `test-windows` gate the release — Release build, unit suites only
   (`Category!=Integration`), `--blame-hang-timeout 5m --blame-crash`
-- `device-tests` also gates the release. It runs the `Category=Integration` suite on the
+- `device-tests` is optional and off by default. When the `DEVICE_TESTS` repository variable
+  is `true` it also gates the release. It runs the `Category=Integration` suite on the
   Linux device rig (v4l2loopback test pattern, uhid virtual Megatec UPS, QEMU-emulated
   USB HID, btvirt Bluetooth controllers) natively so it can reach `/dev`, behind a rig
-  preflight check, and excludes `Fixture=PhysicalWebcam`. The rig is powered on demand:
-  power it on before pushing the tag, because every release job waits for it. On
-  `workflow_dispatch` it skips its steps and succeeds
+  preflight check, and excludes `Fixture=PhysicalWebcam`. Turn it on only
+  while the rig's runner is online, because every release job waits for it. When it is off,
+  and on `workflow_dispatch`, it skips its steps and succeeds
 - `publish` rebuilds non-incrementally (`dotnet build --no-incremental`, i.e. the Rebuild
   target) so every assembly in the release is compiled from the tagged commit, then packs
   those exact outputs with `--no-build`. The self-hosted runners reuse their `_work` dir,
@@ -767,7 +769,7 @@ have blocked every merge rather than raising the bar.
 **CI/CD Conventions:**
 - ✅ `fail-fast: false` on the build matrix — all ticked platforms run even if one fails
 - ✅ Integration tests are excluded from push and PR runs; they only execute on the
-  device rig, as part of a release
+  device rig, as part of a release, when `DEVICE_TESTS` is `true`
 - ✅ Test-result uploads are diagnostic and marked `continue-on-error` — an artifact
   upload failure never blocks a release or fails a green run
 - ✅ Cheap self-hosted Linux verification is automatic; the one hosted leg that runs
