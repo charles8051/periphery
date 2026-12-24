@@ -538,6 +538,16 @@ public class Efm8BootRecordGeneratorTests
     }
 
     [Fact]
+    public void Ub1StartAboveTheBootloader_WritesOnlyTheUpperRegion()
+    {
+        var image = IntelHexImage.FromBytes([(0x0000, 1), (0x3A00, 2), (0xF800, 3)]);
+
+        byte[] stream = Efm8BootRecordGenerator.FromImage(image, Efm8BootOptions.Ub1 with { Start = 0xF800 });
+
+        Assert.Equal([(0x32, 0xF800, 1)], DataLayout(stream));
+    }
+
+    [Fact]
     public void StartIsInclusive_TopIsExclusive_AndBothClipTheImage()
     {
         var options = Efm8BootOptions.Ub1 with { Start = 0x0210, Top = 0x0220 };
