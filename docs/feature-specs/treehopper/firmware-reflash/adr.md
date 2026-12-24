@@ -290,6 +290,8 @@ original scripts and the port, and kept the spec to the record format, device fa
 - `VerifyOnly` throws `ArgumentException` when the image has no data in the selected regions. The port returned a stream
   with no Verify record, which would report a match without checking anything.
 - A bank outside 0 to 255 throws `ArgumentOutOfRangeException`.
+- An EFM8UB1 image with data in `0x3A00`-`0x3FFF` throws `Efm8BootFormatException`. The bootloader occupies that range and
+  rejects writes to it, so the port's stream failed partway through the flash (#52).
 
 **Evidence.** The port and the rewrite were run on the same 20,000 generated images and option sets.
-Every flash stream was identical. The only `VerifyOnly` differences were the empty check described above. The byte-for-byte fixture test is unchanged and passes.
+Before the EFM8UB1 limit was added, every flash stream was identical. The only `VerifyOnly` differences were the empty check described above. The byte-for-byte fixture test is unchanged and passes.

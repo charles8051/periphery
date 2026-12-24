@@ -454,7 +454,6 @@ public class Efm8BootRecordGeneratorTests
             .ToArray();
 
     [Theory]
-    [InlineData(Efm8FlashMap.Ub1, 0x3DFF, 0x3C00)]
     [InlineData(Efm8FlashMap.Ub1, 0xFBBF, 0xFB80)]
     [InlineData(Efm8FlashMap.Bb2, 0x3DFF, 0x3C00)]
     [InlineData(Efm8FlashMap.Bb2, 0xFBBF, 0xFB80)]
@@ -480,13 +479,12 @@ public class Efm8BootRecordGeneratorTests
     }
 
     [Theory]
-    [InlineData(Efm8FlashMap.Ub1, 0x3DFF)]
     [InlineData(Efm8FlashMap.Ub1, 0xFBBF)]
     [InlineData(Efm8FlashMap.Bb2, 0x3DFF)]
     [InlineData(Efm8FlashMap.Bb2, 0xFBBF)]
     [InlineData(Efm8FlashMap.Sb2, 0xF7FF)]
     [InlineData(Efm8FlashMap.Default, 0xFBFF)]
-    [InlineData(Efm8FlashMap.Ub1, 0x3E00)]
+    [InlineData(Efm8FlashMap.Ub1, 0x4000)]
     [InlineData(Efm8FlashMap.Ub1, 0xF7FF)]
     [InlineData(Efm8FlashMap.Ub1, 0xFBC0)]
     [InlineData(Efm8FlashMap.Sb2, 0xF800)]
@@ -500,6 +498,43 @@ public class Efm8BootRecordGeneratorTests
         Assert.Equal(new byte[] { 0x31, 0x36 },
             Efm8Protocol.ParseRecords(Efm8BootRecordGenerator.FromImage(image, options)).Select(r => r.Command));
         Assert.Throws<ArgumentException>(() => Efm8BootRecordGenerator.VerifyOnly(image, options));
+    }
+
+    [Theory]
+    [InlineData(0x3A00)]
+    [InlineData(0x3DFF)]
+    [InlineData(0x3FFF)]
+    public void Ub1ImageWithDataInTheBootloader_IsRefused(int address)
+    {
+        var image = ImageFromBytes(0, 0x02, 0x11).With(address, 0x5A);
+
+        foreach (var build in new Func<IntelHexImage, Efm8BootOptions, byte[]>[]
+            { Efm8BootRecordGenerator.FromImage, Efm8BootRecordGenerator.VerifyOnly })
+        {
+            var ex = Assert.Throws<Efm8BootFormatException>(() => build(image, Efm8BootOptions.Ub1));
+            Assert.Contains($"0x{address:X4}", ex.Message);
+        }
+    }
+
+    [Fact]
+    public void Ub1ImageThatEndsRightBelowTheBootloader_IsWrittenAndVerifiedToItsLastByte()
+    {
+        byte[] stream = Efm8BootRecordGenerator.FromImage(Filled(0x3900, 0x39FF), Efm8BootOptions.Ub1);
+
+        var verify = Assert.Single(Verifies(stream));
+        Assert.Equal((0x3800, 0x39FF), (verify.First, verify.Last));
+        Assert.Equal((0x3980, 128), DataLayout(stream).Select(r => (r.Address, r.Length)).Last());
+    }
+
+    [Fact]
+    public void Ub1BootloaderData_IsIgnored_WhenTopExcludesIt()
+    {
+        var fits = ImageFromBytes(0, 0x02, 0x11);
+        var options = Efm8BootOptions.Ub1 with { Top = 0x3A00 };
+
+        Assert.Equal(
+            Efm8BootRecordGenerator.FromImage(fits, options),
+            Efm8BootRecordGenerator.FromImage(fits.With(0x3A00, 0x5A), options));
     }
 
     [Fact]
@@ -526,7 +561,7 @@ public class Efm8BootRecordGeneratorTests
         var image = IntelHexImage.FromBytes([(0x0000, 1), (0x3DFE, 2), (0xF800, 3), (0xF801, 4)]);
 
         var verifies = Verifies(Efm8BootRecordGenerator.FromImage(
-            image, Efm8BootOptions.Ub1 with { Start = 0x3DFE, Top = 0xF801 }));
+            image, Efm8BootOptions.Ub1 with { Map = Efm8FlashMap.Bb2, Start = 0x3DFE, Top = 0xF801 }));
 
         Assert.Equal([(0x3C00, 0x3DFE), (0xF800, 0xF800)], verifies.Select(v => (v.First, v.Last)));
     }
@@ -619,8 +654,8 @@ public class Efm8BootRecordGeneratorTests
             Efm8BootRecordGenerator.FromImage(ImageFromBytes(0, 1, 2), Efm8BootOptions.Ub1 with { Bank = bank }));
 
     [Theory]
+    [InlineData(0x3A00)]
     [InlineData(0x3DFF)]
-    [InlineData(0x3E00)]
     [InlineData(0xFBC0)]
     public void VerifyOnlyFromBlob_DataLessEraseOutsideEveryRegion_Throws(int address)
     {
