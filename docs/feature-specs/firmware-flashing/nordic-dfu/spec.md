@@ -378,11 +378,11 @@ transmit the init packet faithfully, not to judge it.
 
 ## Licensing
 
-Periphery is licensed **PolyForm Small Business 1.0.0**. Write the protocol from Nordic's
+Periphery is licensed **AGPL-3.0-only** and is also offered under a commercial license. Write the protocol from Nordic's
 published DFU documentation rather than by adapting nRF5 SDK or `nrfutil` source. If any source
 is adapted, attribute it in the change that introduces it rather than in a later review pass,
 matching the [ESP32 spec](../esp32/spec.md)'s RULE-L4. The licenses on the SDK and on `nrfutil`
-have **not** been checked against PolyForm for this spec; do that before copying a line. The
+have **not** been checked against either license for this spec; do that before copying a line. The
 protocol documentation itself carries no such constraint.
 
 ---

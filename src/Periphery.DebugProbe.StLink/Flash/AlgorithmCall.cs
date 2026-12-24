@@ -1,5 +1,5 @@
 // Copyright 2026 Charles Lee
-// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // The call convention (R0-R3 arguments, R9 static base and SP on Init, LR to a breakpoint, clock 0)
 // follows probe-rs (probe-rs/src/flashing/flasher.rs, MIT OR Apache-2.0, Copyright (c) 2019

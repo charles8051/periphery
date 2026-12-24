@@ -14,10 +14,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 - **`periphery serial select`**. Lists the serial ports and opens a terminal on the one picked with the arrow keys and Enter. Rows are in port order, numbers compared as numbers (`COM4` before `COM29`), and show the port with the device's name and maker. `--name` narrows the list, and the line options are the same as `periphery serial`. It needs an interactive terminal. Device names in the list and in `serial`'s status lines are printed with control characters replaced by U+FFFD, so a device cannot send escape sequences to the terminal through its name. `serial` is now a branch whose default command is the terminal, so `periphery serial COM4` is unchanged.
 
 ### Changed
+- **Periphery is licensed under the GNU AGPL, version 3 only** (ADR-0095). It was PolyForm Small Business 1.0.0. `LICENSE-EXCEPTION.md` adds permission to combine it with named components, and a commercial license is available. Packages already published keep their license.
+- **The Treehopper firmware is MIT, except its Silicon Labs files**, and no longer includes Keil's startup file. The build reads that file from the installed 8051 SDK. The firmware image is unchanged.
 - **The EFM8 boot-record generator and upload loop are implemented from a behavior spec** (firmware-reflash ADR, Decision 14). They replace a port of Silicon Labs' tools. Flash streams are byte-for-byte the same.
 
 ### Fixed
-- **The Treehopper SDK's MIT notice was missing.** `THIRD-PARTY-NOTICES.md` now carries it and ships in every package. It also names the Silicon Labs and Keil files in the Treehopper firmware folder.
+- **The Treehopper SDK's MIT notice was missing.** `THIRD-PARTY-NOTICES.md` now carries it and ships in every package. It also names the Silicon Labs files in the Treehopper firmware folder.
 - **`Efm8BootRecordGenerator.VerifyOnly` throws `ArgumentException` when the image has no data in the selected flash regions.** It returned a stream with no Verify record, which reported a match without checking anything.
 - **`Efm8BootRecordGenerator` rejects a bank outside 0 to 255** with `ArgumentOutOfRangeException`. It was truncated to one byte.
 - **Windows could not open a WinUSB function of a composite device** (ADR-0094, implementation note 1). `UsbDevice.OpenAsync` resolved the device's interface path through `GUID_DEVINTERFACE_USB_DEVICE`, which only the composite parent exposes. A WinUSB-bound function such as an ST-Link's `MI_00` exposes the GUIDs its INF registered, so the open failed. The resolver now falls back to the device's `DeviceInterfaceGUIDs`. An STLINK-V3E's debug function and an nRF DK's on-board J-Link now open, and single-function WinUSB devices still resolve as before.

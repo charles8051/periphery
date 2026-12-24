@@ -132,15 +132,14 @@ Contributions are welcome. Start with [CONTRIBUTING.md](https://github.com/charl
 
 ## License
 
-[PolyForm Small Business 1.0.0](https://polyformproject.org/licenses/small-business/1.0.0) -
-see [LICENSE.md](https://github.com/charles8051/periphery/blob/main/LICENSE.md).
+Copyright 2026 Charles Lee. Licensed under the [GNU Affero General Public License, version 3 only](https://github.com/charles8051/periphery/blob/main/LICENSE.md),
+with an [additional permission](https://github.com/charles8051/periphery/blob/main/LICENSE-EXCEPTION.md) to combine it with a few proprietary and Ms-PL
+components.
 
-Source-available, not open source. Every right the licence grants - including
-making changes and redistributing - is granted only for a *permitted purpose*, and
-use for the benefit of a company is a permitted purpose only below the
-employee-count and revenue thresholds the licence sets.
+To use Periphery in a product that can't meet the AGPL's terms, ask for a commercial license by opening a
+[GitHub issue](https://github.com/charles8051/periphery/issues).
 
-[LICENSE.md](https://github.com/charles8051/periphery/blob/main/LICENSE.md) is the authoritative statement of the terms. This paragraph
-points at it and is not a summary of it.
+The Treehopper firmware source has [its own terms](https://github.com/charles8051/periphery/blob/main/src/Periphery.Treehopper/firmware/Treehopper-EFM8/LICENSE.md).
+Packages released before this change keep the PolyForm Small Business 1.0.0 license they shipped with.
 
 Third-party material is listed in [THIRD-PARTY-NOTICES.md](https://github.com/charles8051/periphery/blob/main/THIRD-PARTY-NOTICES.md).

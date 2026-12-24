@@ -82,15 +82,15 @@ Three consequences fall out of that table.
 
 ## Licensing (read before writing a line of protocol code)
 
-Periphery is licensed **PolyForm Small Business 1.0.0**. That is incompatible with GPL, and
-the ESP32 tooling ecosystem is split across three licenses. Getting this wrong is not a style
+Periphery is licensed **AGPL-3.0-only** and is also offered under a commercial license. GPL code
+cannot be offered under the commercial license, and the ESP32 tooling ecosystem is split across three licenses. Getting this wrong is not a style
 problem; it is a relicensing problem discovered after the fact.
 
 | Source | License | Use here |
 |---|---|---|
 | [Espressif serial-protocol docs][serial-protocol] | documentation | **Primary specification.** Implement from this. |
 | Chip Technical Reference Manuals / datasheets | documentation | **Primary source for constants** — magic register values, flash offsets, memory maps. |
-| [`espressif/esp-serial-flasher`][esp-serial-flasher] | **Apache-2.0** | **Permitted reference implementation**, under RULE-L4. Apache-2.0 permits redistribution in a PolyForm-licensed work; its §4 notice conditions are **not** optional. |
+| [`espressif/esp-serial-flasher`][esp-serial-flasher] | **Apache-2.0** | **Permitted reference implementation**, under RULE-L4. Apache-2.0 permits redistribution in an AGPL or commercially licensed work; its §4 notice conditions are **not** optional. |
 | [`espressif/esptool`][esptool] | **GPL-2.0** | **Do not read as a source for code.** Do not copy, port, transliterate, or derive constants from its Python source. |
 | `esptool`'s `flasher_stub` binaries | **GPL-2.0** | **Never vendored.** See [Stub policy](#stub-policy). |
 | Packets captured from a running `esptool` | not covered by GPL | **Permitted as test vectors.** GPL-2.0 governs the program, not the bytes it puts on a wire. |
@@ -317,7 +317,7 @@ public sealed class Esp32UsbDfuProvider : IBootloaderProvider          // 303A:0
 `esptool` uploads a compiled stub loader into RAM before flashing. **This spec does not.**
 
 **Why not — licensing first.** The stubs in `esptool`'s `flasher_stub` are GPL-2.0. Vendoring
-them into a PolyForm-licensed NuGet package is not a dependency-hygiene question, it is a
+them into a Periphery NuGet package is not a dependency-hygiene question, it is a
 license violation (RULE-L2). Building equivalents from source at our build time would drag an
 Xtensa and RISC-V toolchain into CI to solve a problem we do not have to have.
 

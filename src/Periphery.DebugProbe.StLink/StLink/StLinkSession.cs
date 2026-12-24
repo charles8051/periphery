@@ -1,5 +1,5 @@
 // Copyright 2026 Charles Lee
-// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // The open sequence (mode to idle, version, firmware floor, voltage, SWD entry, AP init) and the
 // read-then-GETLASTRWSTATUS2 pattern follow probe-rs (probe-rs/src/probe/stlink/mod.rs,

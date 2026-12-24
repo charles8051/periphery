@@ -1,5 +1,5 @@
 // Copyright 2026 Charles Lee
-// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // Bench probe for ADR-0094. Opens the first ST-Link debug function Periphery enumerates.
 //

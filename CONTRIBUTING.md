@@ -6,9 +6,11 @@ agree on shape than to unpick a finished branch.
 
 ## Before you start
 
-**Licence.** Periphery is under [PolyForm Small Business 1.0.0](LICENSE.md), which is
-source-available rather than open source. Read it before contributing; it is short,
-and it restricts *use* in ways an OSI licence would not.
+**Licence.** Periphery is under the [AGPL, version 3 only](LICENSE.md), with an
+[additional permission](LICENSE-EXCEPTION.md). It is also offered under a commercial
+licence, so code from anyone else can be merged only with a written grant that allows
+both. Open an issue before writing code. Never copy in GPL, LGPL or AGPL code from
+another project: it could not be offered under the commercial licence.
 
 **Issues are the backlog.** There is no separate tracker and no roadmap file — open
 issues are the whole list.

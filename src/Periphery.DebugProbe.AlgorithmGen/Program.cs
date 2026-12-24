@@ -1,5 +1,5 @@
 // Copyright 2026 Charles Lee
-// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // flash-algorithm-gen: writes the flash algorithm records for Periphery.DebugProbe.StLink from the
 // pinned CMSIS-Pack inputs in Packs/ (ADR-0094 D9).
