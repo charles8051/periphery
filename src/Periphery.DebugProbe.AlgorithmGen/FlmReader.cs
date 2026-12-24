@@ -1,5 +1,5 @@
 // Copyright 2026 Charles Lee
-// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // The section names and the code, data, BSS layout follow probe-rs's target-gen
 // (target-gen/src/algorithm_binary.rs, MIT OR Apache-2.0, Copyright (c) 2019 probe-rs). The

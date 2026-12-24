@@ -42,7 +42,8 @@ Extracted from `.cproject` (Release config):
 - Compiler: **C51** `OPTIMIZE(9,SIZE)`, `DEBUG OBJECTEXTEND` (the actual flags are
   in `build.ps1`'s `$CFLAGS`; `SIZE` is deliberate - level 9 is the maximum and
   `SPEED` costs ~40 bytes we do not have)
-- Startup: **AX51** on `src/SILABS_STARTUP.A51`
+- Startup: **AX51** on the 8051 SDK's `Device/shared/si8051Base/SILABS_STARTUP.A51`. It is not in this
+  repository, because it gives no permission to redistribute it. A Simplicity Studio build needs a copy in `src/`
 - Linker: **LX51** (extended), Intel HEX via **OHX51**
 - Toolchain: Keil 8051 **9.60** (project authored against 9.53 - forward
   compatible); 8051 SDK **v4.3.1** (project references 4.0.9 - newer, layout

@@ -38,7 +38,7 @@ and modified. The files named in the next section have their own terms.
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
 
-## Silicon Labs and Keil files in the Treehopper firmware
+## Silicon Labs files in the Treehopper firmware
 
 These files are in the repository only. No NuGet package contains them. All are under
 `src/Periphery.Treehopper/firmware/Treehopper-EFM8`.
@@ -46,10 +46,11 @@ These files are in the repository only. No NuGet package contains them. All are 
 - Files that carry a Silicon Laboratories Inc. copyright notice, mainly under `lib/`, are covered by the
   [Silicon Labs software license agreement](http://developer.silabs.com/legal/version/v11/Silicon_Labs_Software_License_Agreement.txt).
   It limits their use to systems that contain Silicon Labs products.
-- `src/SILABS_STARTUP.A51` is part of the C51 compiler package, Copyright (c) 1988-2005 Keil Elektronik GmbH and Keil
-  Software, Inc.
+- `dist/Treehopper.hex` and `dist/treehopper.tfi` are built from the firmware source, so they contain compiled Silicon
+  Labs code. The same agreement covers that code.
 
-Periphery's license does not apply to these files.
+Periphery's license does not apply to these files. The rest of the firmware is under the MIT License. See its
+[LICENSE.md](https://github.com/charles8051/periphery/blob/main/src/Periphery.Treehopper/firmware/Treehopper-EFM8/LICENSE.md).
 
 ## probe-rs and Open-CMSIS-Pack
 

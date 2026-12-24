@@ -1,5 +1,5 @@
 // Copyright 2026 Charles Lee
-// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+// SPDX-License-Identifier: AGPL-3.0-only
 //
 // The ST-Link command codes, response layouts, PID-to-endpoint table and firmware floors here are
 // adapted from probe-rs (probe-rs/src/probe/stlink/, MIT OR Apache-2.0, Copyright (c) 2019 probe-rs).

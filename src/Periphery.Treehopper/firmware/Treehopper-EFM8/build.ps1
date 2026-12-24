@@ -65,9 +65,11 @@ function Invoke-Tool([string]$exe, [string[]]$toolArgs, [string]$what, [int]$max
 }
 
 # 1) Startup (AX51 extended assembler).
-Write-Host "[ASM] src\SILABS_STARTUP.A51"
+$startup = Join-Path $SdkRoot "Device\shared\si8051Base\SILABS_STARTUP.A51"
+if (-not (Test-Path $startup)) { throw "Startup file not found: $startup" }
+Write-Host "[ASM] $startup"
 $asmInc = "INCDIR(inc\config;$SdkRoot\Device\shared\si8051Base)"
-& (Join-Path $bin "AX51.exe") "src\SILABS_STARTUP.A51" $asmInc "OBJECT($obj\SILABS_STARTUP.OBJ)" "NOPRINT" | Out-Null
+& (Join-Path $bin "AX51.exe") $startup $asmInc "OBJECT($obj\SILABS_STARTUP.OBJ)" "NOPRINT" | Out-Null
 if ($LASTEXITCODE -gt 1) { throw "AX51 failed (exit $LASTEXITCODE)" }
 
 # 2) Compile every C source under src\ + the selected lib dirs.

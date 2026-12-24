@@ -9,6 +9,23 @@ change does not, so behaviour changes are listed too. [CHANGELOG.md](../CHANGELO
 is the full record of each release. Releases before `v4.2.0-alpha.1` are described only
 there.
 
+## Unreleased
+
+### 1. The license is AGPL-3.0-only
+
+Periphery was under PolyForm Small Business 1.0.0. Using it inside a company is now free at any size. Shipping it in a
+product means offering that product's source under the AGPL, or buying a commercial license. This affects small
+companies that ship closed-source products, which PolyForm allowed for free. Versions already published keep the
+PolyForm license.
+
+### 2. `Efm8BootRecordGenerator` rejects three inputs it used to accept
+
+An EFM8UB1 image with data in `0x3A00`-`0x3FFF` throws `Efm8BootFormatException`. The bootloader occupies that range and
+rejects writes there, so the flash used to fail partway.
+
+`VerifyOnly` throws `ArgumentException` when the image has no data in the selected flash regions. It used to return a
+stream that checked nothing. A bank outside 0 to 255 throws `ArgumentOutOfRangeException`. It used to be truncated.
+
 ## `v5.0.0` — since `v4.3.0`
 
 ### 1. On Linux, Bluetooth results are bonds, not connection objects
