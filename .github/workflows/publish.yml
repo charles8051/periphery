@@ -276,8 +276,8 @@ jobs:
       PERIPHERY_LINUX_DEVICE_TESTS: "1"
     steps:
       - name: Report that the device tests are off
-        if: github.event_name == 'push' && vars.DEVICE_TESTS != 'true'
-        run: echo "::notice::Device tests did not run. The DEVICE_TESTS repository variable is not true."
+        if: github.event_name != 'push' || vars.DEVICE_TESTS != 'true'
+        run: echo "::notice::Device tests did not run. They need a tag push and the DEVICE_TESTS repository variable set to true."
 
       - uses: actions/checkout@v6
         if: github.event_name == 'push' && vars.DEVICE_TESTS == 'true'
