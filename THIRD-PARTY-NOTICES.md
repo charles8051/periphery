@@ -11,7 +11,7 @@ Parts of these packages are ported from the
 
 - `Periphery.Treehopper`: the wire protocol, its byte values and packet shapes.
 - `Periphery.Treehopper.Libraries`: the peripheral drivers that follow the SDK's `Treehopper.Libraries`.
-- `Periphery.Bootloader.Efm8.Usb`: the upload loop, from `FirmwareUpdateDevice.cs`.
+- `Periphery.Bootloader.Efm8.Usb`: the HID report handling, from `FirmwareUpdateDevice.cs`.
 
 The firmware source in `src/Periphery.Treehopper/firmware/Treehopper-EFM8` is copied from the SDK's `Firmware-EFM8`
 and modified. The files named in the next section have their own terms.
@@ -37,18 +37,6 @@ and modified. The files named in the next section have their own terms.
     LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
-
-## Silicon Labs EFM8 bootloader tools
-
-`Periphery.Bootloader.Efm8.Usb` contains code derived from the tools in Silicon Labs' AN945SW package, Copyright (c) 2015
-by Silicon Laboratories Inc. All rights reserved.
-
-- `Efm8BootRecordGenerator.cs` is a modified C# port of `hex2boot` 1.10.
-- `Efm8BootloaderUploader.cs` follows `efm8load.py`.
-
-They are not the original software. The package's Python sources, including `efm8load.py`, are under the
-[Silicon Labs software license agreement](http://developer.silabs.com/legal/version/v11/Silicon_Labs_Software_License_Agreement.txt),
-which limits their use to systems that contain Silicon Labs products. The package gives no separate terms for `hex2boot`.
 
 ## Silicon Labs and Keil files in the Treehopper firmware
 

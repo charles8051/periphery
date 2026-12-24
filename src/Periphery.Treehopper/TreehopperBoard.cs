@@ -317,7 +317,7 @@ public sealed partial class TreehopperBoard : IAsyncDisposable
     /// <summary>
     /// Reboots the board into its USB-HID bootloader (re-enumerates as a DFU device at
     /// <c>0x10C4:0xEAC9</c>). This handle is dead afterwards. To reboot, replay a
-    /// hex2boot-produced firmware image, and return to the app in one call, use
+    /// boot-record firmware image, and return to the app in one call, use
     /// <c>TreehopperFirmwareUpdate.ReflashAsync</c> (in the <c>Periphery.Treehopper.Firmware</c>
     /// package), which wraps this plus the generic <c>Periphery.Bootloader.Efm8.Usb</c> uploader.
     /// </summary>

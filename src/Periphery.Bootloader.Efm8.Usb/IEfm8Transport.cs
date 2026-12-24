@@ -16,8 +16,7 @@ namespace Periphery.Bootloader.Efm8.Usb;
 /// </summary>
 /// <remarks>
 /// The production implementation is <see cref="HidEfm8Transport"/>; the protocol is
-/// otherwise link-agnostic (the SiLabs bootloader also speaks UART and SMBus, see
-/// <c>efm8load.py</c>), so the uploader binds to this seam rather than to HID.
+/// otherwise link-agnostic (the SiLabs bootloader also speaks UART and SMBus), so the uploader binds to this seam rather than to HID.
 /// </remarks>
 public interface IEfm8Transport
 {

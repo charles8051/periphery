@@ -19,10 +19,8 @@ namespace Periphery.Bootloader.Efm8.Usb;
 /// <c>new HidReport(0, chunk)</c>; the Periphery.Hid Windows backend builds a buffer
 /// of the descriptor-declared output length (65 bytes = the report ID byte + the
 /// 64-byte payload), sets <c>buffer[0] = 0</c>, copies the chunk after it, and
-/// zero-pads the rest (<c>WindowsHidDevice.cs:160-178</c>). That reproduces exactly
-/// what the SiLabs reference does on Windows — <c>efm8load.py</c> prepends a dummy
-/// report-ID byte <c>b'\x00'</c> to every output report (<c>efm8load.py:44-48,58-64</c>)
-/// and the upstream C# loader writes a <c>SizeOut + 1</c> buffer with
+/// zero-pads the rest (<c>WindowsHidDevice.cs:160-178</c>). The Treehopper
+/// SDK loader does the same: it writes a <c>SizeOut + 1</c> buffer with
 /// <c>buffer[0] = 0</c> (<c>FirmwareUpdateDevice.cs:105-111</c>). The chunking is
 /// done by <see cref="Efm8Protocol.ChunkFrame"/>, not here.
 /// </para>
@@ -30,8 +28,7 @@ namespace Periphery.Bootloader.Efm8.Usb;
 /// On read, the OS prepends the report ID; Periphery.Hid strips it into
 /// <see cref="HidReport.ReportId"/> and returns the payload in
 /// <see cref="HidReport.Data"/> (<c>WindowsHidDevice.cs:134-158</c>), so the reply
-/// status is <c>Data.Span[0]</c> — the same byte <c>efm8load.py</c> reads as
-/// <c>in_report[0]</c> (<c>efm8load.py:50-56</c>).
+/// status is <c>Data.Span[0]</c>.
 /// </para>
 /// <para>
 /// This transport does not own the <see cref="HidDevice"/>; the caller opens and
@@ -41,7 +38,7 @@ namespace Periphery.Bootloader.Efm8.Usb;
 /// </remarks>
 public sealed class HidEfm8Transport : IEfm8Transport
 {
-    /// <summary>Reply byte for a timeout / empty read — mirrors efm8load's <c>'?'</c>.</summary>
+    /// <summary>Reply byte for a timeout / empty read.</summary>
     private const byte UnknownReply = (byte)'?';
 
     private readonly HidDevice _device;
@@ -71,7 +68,7 @@ public sealed class HidEfm8Transport : IEfm8Transport
         var report = await _device.ReadReportAsync(ct).ConfigureAwait(false);
         // Keep the whole input report, not just the status byte: on a bad reply the trailing bytes
         // tell a shifted-ack framing desync from pure bus corruption (see Efm8Reply). An empty read
-        // maps to the '?' non-acknowledge, as efm8load does.
+        // maps to the '?' non-acknowledge.
         return Efm8Reply.FromReport(report.Data.Span, UnknownReply);
     }
 }

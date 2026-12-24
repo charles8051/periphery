@@ -9,7 +9,7 @@ namespace Periphery.Treehopper.Control;
 public sealed record TreehopperControlOptions
 {
     /// <summary>
-    /// The firmware image (a hex2boot-produced .tfi/.efm8) used by the
+    /// The firmware image (a .tfi/.efm8 boot-record file) used by the
     /// <see cref="AppIntent.UpdateFirmware"/> intent. Null disables firmware updates
     /// (the intent reports an error). The front-end resolves this (embedded / --file).
     /// </summary>

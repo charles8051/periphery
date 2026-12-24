@@ -16,8 +16,6 @@ namespace Periphery.Bootloader.Efm8.Usb;
 /// <para>
 /// The exact meaning of the three error bytes (<c>'A' 'B' 'C'</c>) varies between
 /// the AN945 primary source and the open re-implementations; the labels here follow
-/// the host-side convention in the SiLabs <c>efm8load.py</c> reference
-/// (<c>efm8load.py:112</c>, valid replies <c>b'@ABC'</c>) and
 /// the survey at <c>docs/explorations/treehopper-firmware-update.md</c>. They are
 /// diagnostic only — the uploader treats every non-<c>'@'</c> byte identically (stop
 /// and report), so a wrong label can never cause a wrong continue/stop decision.
@@ -39,8 +37,7 @@ public enum Efm8ReplyCode : byte
 
     /// <summary>
     /// <c>'?'</c> (0x3F) — any byte the bootloader never emits, or a timeout /
-    /// empty read. Mirrors <c>efm8load.py</c>'s mapping of an unrecognised reply
-    /// to <c>'?'</c> (<c>efm8load.py:115</c>).
+    /// empty read.
     /// </summary>
     Unknown = 0x3F,
 }

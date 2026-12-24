@@ -9,9 +9,8 @@ using System.Linq;
 namespace Periphery.Firmware;
 
 /// <summary>
-/// An immutable, sparse address-to-byte image parsed from Intel HEX text — the
-/// pure-core counterpart of the Python <c>intelhex.IntelHex</c> that
-/// <c>hex2boot</c> consumes. No IO: <see cref="Parse"/> takes the HEX text, and
+/// An immutable, sparse address-to-byte image parsed from Intel HEX text.
+/// No IO: <see cref="Parse"/> takes the HEX text, and
 /// every accessor is a total function over the parsed bytes (ADR-0052 functional
 /// core).
 /// </summary>
