@@ -22,8 +22,13 @@
 //   legs        one per CI job: workflow (part of the key) and either solution or units
 //
 // A key covers: the leg, OS, architecture and .NET SDK, the unit's projects and all they reference, files its
-// projects name by relative path, and every file outside all projects that is not ignored. A test project whose source looks
-// for the repository root depends on the whole checkout unless its config has reads.
+// projects name by relative path, build files (Directory.*.props and the like) in or above those projects, and every
+// file outside all projects that is not ignored. Two cases depend on the whole checkout: a ProjectReference this file
+// cannot resolve, and, unless its config has reads, a test project whose source looks for the repository root.
+//
+// A ledger is trusted when the run that uploaded it came from this repository. Anyone who can push here can also edit
+// the workflow to pass, so the ledger gives them nothing new. The workflow and this folder are part of every key, so a
+// branch that breaks either one cannot record a pass that main would accept unless main has the same break.
 //
 // This file is copied verbatim between repositories. Only config.json differs.
 
@@ -103,16 +108,22 @@ static class Core
                 .Distinct(),
         ];
 
-    // References written without a leading ..\ (a project in a folder below this one).
-    public static IReadOnlyList<string> ProjectReferences(string projectPath, string xml) =>
+    // Null stands for a reference that needs MSBuild to resolve, such as one written with a property or a wildcard.
+    public static IReadOnlyList<string?> ProjectReferences(string projectPath, string xml) =>
         [
             .. Regex
-                .Matches(xml, @"<ProjectReference\s[^>]*Include\s*=\s*""([^""]+)""")
-                .SelectMany(m => m.Groups[1].Value.Split(';', StringSplitOptions.RemoveEmptyEntries))
-                .Select(p => Normalize(Folder(projectPath) + "/" + p.Trim()))
-                .OfType<string>()
+                .Matches(Regex.Replace(xml, "<!--.*?-->", "", RegexOptions.Singleline), @"<ProjectReference\s[^>]*?Include\s*=\s*(?:""([^""]*)""|'([^']*)')")
+                .SelectMany(m => (m.Groups[1].Value + m.Groups[2].Value).Split(';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
+                .Select(p => Regex.Replace(p, @"^\$\(MSBuild(ThisFile|Project)Directory\)[\\/]?", ""))
+                .Select(p => p.IndexOfAny(['$', '*', '?', '@', '%']) >= 0 ? null : Normalize(Folder(projectPath) + "/" + p))
                 .Distinct(),
         ];
+
+    // Files that MSBuild, NuGet or the compiler picks up from a project's folder and every folder above it.
+    public static bool IsBuildFile(string path) =>
+        Regex.IsMatch(path, @"(^|/)(Directory\.[^/]*\.(props|targets|rsp)|nuget\.config|global\.json|\.editorconfig|\.globalconfig)$", RegexOptions.IgnoreCase);
+
+    public static bool IsInOrAbove(string folder, string other) => folder == "" || other == folder || other.StartsWith(folder + "/");
 
     public static HashSet<string> Closure(IEnumerable<string> roots, Func<string, IEnumerable<string>> references)
     {
@@ -190,6 +201,7 @@ record Repository(
     IReadOnlyDictionary<string, string> ProjectByFolder,
     Func<string, IReadOnlyList<string>> RelativePaths,
     Func<string, IReadOnlyList<string>> References,
+    Func<string, bool> HasUnresolvedReference,
     Func<Unit, bool> LooksForRoot
 )
 {
@@ -200,17 +212,23 @@ record Repository(
         var byFolder = projects.Order(StringComparer.Ordinal).GroupBy(Core.Folder).ToDictionary(g => g.Key, g => g.First());
         var paths = new Dictionary<string, IReadOnlyList<string>>();
         var refs = new Dictionary<string, IReadOnlyList<string>>();
+        // References from a shared build file resolve against each importing project, so do not guess which.
+        var shared = blobs.Keys.Any(f => (f.EndsWith(".props") || f.EndsWith(".targets")) && read(f).Contains("<ProjectReference"));
+        var unresolved = new HashSet<string>();
         foreach (var project in projects)
         {
             var xml = read(project);
+            if (shared || Core.ProjectReferences(project, xml).Any(r => r is null || !projects.Contains(r)))
+                unresolved.Add(project);
             paths[project] = Core.RelativePaths(project, xml);
-            refs[project] = [.. paths[project].Concat(Core.ProjectReferences(project, xml)).Where(projects.Contains).Distinct()];
+            refs[project] = [.. paths[project].Concat(Core.ProjectReferences(project, xml).OfType<string>()).Where(projects.Contains).Distinct()];
         }
         return new(
             blobs,
             byFolder,
             p => paths[p],
             p => refs[p],
+            unresolved.Contains,
             unit =>
                 blobs.Keys.Any(f =>
                     f.EndsWith(".cs")
@@ -225,13 +243,15 @@ record Repository(
         var closure = Core.Closure(unit.Roots, References);
         var folders = closure.Select(Core.Folder).ToHashSet();
         var named = closure.SelectMany(RelativePaths).ToHashSet();
-        var reads = unit.Reads ?? (LooksForRoot(unit) ? ["**"] : []);
+        var reads = closure.Any(HasUnresolvedReference) ? ["**"] : unit.Reads ?? (LooksForRoot(unit) ? ["**"] : []);
 
         bool IsInput(string file)
         {
             if (file == workflow || file.StartsWith(".github/test-ledger/"))
                 return true;
             if (Core.Selects(reads, file))
+                return true;
+            if (Core.IsBuildFile(file) && folders.Any(f => Core.IsInOrAbove(Core.Folder(file), f)))
                 return true;
             if (named.Contains(file))
                 return true;
@@ -287,8 +307,9 @@ static class Shell
             $"{(OperatingSystem.IsWindows() ? "windows" : OperatingSystem.IsMacOS() ? "macos" : "linux")} {RuntimeInformation.OSArchitecture}",
             Run("dotnet", "--version").Trim(),
         ];
+        var inputs = units.ToDictionary(u => u.Name, u => repository.Inputs(u, ignore, workflow));
         var keys = units
-            .Select(u => (u.Name, Core.Key(environment, repository.Inputs(u, ignore, workflow).Select(f => KeyValuePair.Create(f, repository.Blobs[f])))))
+            .Select(u => (u.Name, Core.Key(environment, inputs[u.Name].Select(f => KeyValuePair.Create(f, repository.Blobs[f])))))
             .ToList();
 
         IReadOnlyList<Entry> ledger = force ? [] : await Ledger(leg);
@@ -309,9 +330,9 @@ static class Shell
         );
 
         Append("GITHUB_OUTPUT", $"any={(selected.Count > 0 ? "true" : "false")}\nselected=|{string.Join('|', selected.Select(u => u.Name))}|\n");
-        var report = new StringBuilder($"### Test ledger: {leg}\n\n{selected.Count} of {units.Count} selected\n\n| Unit | Decision | Key |\n|---|---|---|\n");
+        var report = new StringBuilder($"### Test ledger: {leg}\n\n{selected.Count} of {units.Count} selected, {repository.Blobs.Count} files in the checkout\n\n| Unit | Decision | Input files | Key |\n|---|---|---|---|\n");
         foreach (var d in decisions)
-            report.Append($"| {d.Unit} | {(d.PassedAt is { } at ? $"skip, passed {at:yyyy-MM-dd HH:mm}Z" : "run")} | `{d.Key[..12]}` |\n");
+            report.Append($"| {d.Unit} | {(d.PassedAt is { } at ? $"skip, passed {at:yyyy-MM-dd HH:mm}Z" : "run")} | {inputs[d.Unit].Count} | `{d.Key[..12]}` |\n");
         Append("GITHUB_STEP_SUMMARY", report.ToString());
         Console.WriteLine(report);
         return 0;
@@ -454,6 +475,11 @@ static class SelfTest
             ["src/C/Linked.cs"] = "",
             ["src/C/Other.cs"] = "",
             ["src/C/Assets/x.bin"] = "",
+            ["src/C/Directory.Build.props"] = "<Project/>",
+            ["src/C/Nested/N.csproj"] = "<Project/>",
+            ["src/C/Nested/N.cs"] = "",
+            ["tests/N.Tests/N.Tests.csproj"] = "<ProjectReference Condition=\"true\" Include='../../src/C/Nested/N.csproj' />",
+            ["tests/P.Tests/P.Tests.csproj"] = """<ProjectReference Include="$(SharedProject)" />""",
             ["tests/A.Tests/A.Tests.csproj"] = """<ProjectReference Include="../../src/A/A.csproj" />""",
             ["tests/A.Tests/T.cs"] = "",
             ["tests/B.Tests/B.Tests.csproj"] =
@@ -481,27 +507,29 @@ static class SelfTest
             return string.Join(' ', Keys(changed, scanReads).Where(k => before[k.Key] != k.Value).Select(k => k.Key).Order(StringComparer.Ordinal));
         }
 
-        const string All = "A.Tests B.Tests C Scan.Tests";
+        const string All = "A.Tests B.Tests C N.Tests P.Tests Scan.Tests";
         void Affects(string changed, string expected, IReadOnlyList<string>? scanReads = null) =>
             Check(Affected(changed, scanReads) == expected, $"{changed}: expected [{expected}], got [{Affected(changed, scanReads)}]");
 
         Check(string.Join(' ', Keys().Keys.Order(StringComparer.Ordinal)) == All, "units are the tests plus the uncovered project");
-        Affects("src/A/A.cs", "A.Tests B.Tests", []);
-        Affects("src/B/B.cs", "B.Tests", []);
-        Affects("src/C/Linked.cs", "B.Tests C", []);
-        Affects("src/C/Assets/x.bin", "B.Tests C", []);
-        Affects("src/C/Other.cs", "C", []);
-        Affects("tests/A.Tests/T.cs", "A.Tests", []);
+        Affects("src/A/A.cs", "A.Tests B.Tests P.Tests", []);
+        Affects("src/B/B.cs", "B.Tests P.Tests", []);
+        Affects("src/C/Linked.cs", "B.Tests C P.Tests", []);
+        Affects("src/C/Assets/x.bin", "B.Tests C P.Tests", []);
+        Affects("src/C/Other.cs", "C P.Tests", []);
+        Affects("tests/A.Tests/T.cs", "A.Tests P.Tests", []);
         Affects("global.json", All, []);
         Affects(".github/workflows/ci.yml", All, []);
         Affects(".github/test-ledger/config.json", All, []);
-        Affects("docs/guide.md", "", []);
-        Affects("src/A/README.md", "", []);
-        Affects(".github/workflows/other.yml", "", []);
-        Affects("docs/guide.md", "Scan.Tests");
-        Affects("src/C/Other.cs", "C Scan.Tests");
-        Affects("docs/guide.md", "", ["**", "!docs/**"]);
-        Affects("src/C/Other.cs", "C Scan.Tests", ["**", "!docs/**"]);
+        Affects("docs/guide.md", "P.Tests", []);
+        Affects("src/A/README.md", "P.Tests", []);
+        Affects(".github/workflows/other.yml", "P.Tests", []);
+        Affects("docs/guide.md", "P.Tests Scan.Tests");
+        Affects("src/C/Other.cs", "C P.Tests Scan.Tests");
+        Affects("docs/guide.md", "P.Tests", ["**", "!docs/**"]);
+        Affects("src/C/Other.cs", "C P.Tests Scan.Tests", ["**", "!docs/**"]);
+        Affects("src/C/Nested/N.cs", "N.Tests P.Tests", []);
+        Affects("src/C/Directory.Build.props", "C N.Tests P.Tests", []);
         Check(Keys(sdk: "11").All(k => k.Value != Keys()[k.Key]), "the SDK is part of every key");
 
         var now = new DateTimeOffset(2026, 1, 10, 0, 0, 0, TimeSpan.Zero);
