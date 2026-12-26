@@ -66,6 +66,37 @@ public class DeviceWatcherThreadSafetyTests
     }
 
     [Fact]
+    public async Task StartQueuedBehindDispose_ThrowsWatcherObjectDisposedException_AndDoesNotRestart()
+    {
+        // Regression test for #262:
+        // 1. Start #1 enters provider, holding _lifecycleLock.
+        // 2. DisposeAsync queues behind Start #1.
+        // 3. Start #2 passes the pre-lock check and queues behind DisposeAsync.
+        // 4. Release Start #1. Start #1 and DisposeAsync succeed; Start #2 must observe
+        //    WatcherPhase.Disposed inside the lock, throw ObjectDisposedException naming
+        //    DeviceWatcher (not SemaphoreSlim), and never touch the provider.
+        var monitor = new FakeDeviceMonitorProvider();
+        var holdStart = new TaskCompletionSource();
+        monitor.HoldStartUntil = holdStart.Task;
+        var watcher = new DeviceWatcher(FakeDeviceProvider.Empty(), monitor);
+
+        var start1 = watcher.StartAsync();
+        await monitor.StartEntered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var dispose = watcher.DisposeAsync().AsTask();
+        var start2 = watcher.StartAsync();
+        holdStart.SetResult();
+
+        await start1.WaitAsync(TimeSpan.FromSeconds(10));
+        await dispose.WaitAsync(TimeSpan.FromSeconds(10));
+
+        var ex = await Assert.ThrowsAsync<ObjectDisposedException>(() => start2.WaitAsync(TimeSpan.FromSeconds(10)));
+        Assert.Equal(nameof(DeviceWatcher), ex.ObjectName);
+        Assert.Equal(1, monitor.StartAttempts);
+        Assert.Equal(1, monitor.DisposeCount);
+    }
+
+    [Fact]
     public async Task StressTest_ManyWatchers_ConcurrentOperations()
     {
         var watchers = Enumerable.Range(0, 3)

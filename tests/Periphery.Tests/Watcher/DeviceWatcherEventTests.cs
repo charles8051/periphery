@@ -204,6 +204,40 @@ public class DeviceWatcherEventTests
     }
 
     [Fact]
+    public async Task Snapshot_DeviceFilteredOutByWatcher_StillCascadesDeactivatedToTrackerOnDisappear()
+    {
+        // Regression test for #368: watcher filters to USB, tracker watches Bluetooth.
+        // The Bluetooth device in the snapshot must enter KnownConnectedIds unconditionally
+        // so Disappeared cascades Deactivated to the tracker even though the watcher filter
+        // rejected the global Appeared/Activated events.
+        var btDevice = MakeDevice(id: "BT\\1", category: DeviceCategory.Bluetooth, isActive: true);
+        var (watcher, _, monitor) = CreateWatcher(btDevice);
+        watcher.OfCategory(DeviceCategory.Usb);
+        var tracker = watcher.AddTracker(f => f.OfCategory(DeviceCategory.Bluetooth), "BTTracker");
+
+        var watcherEvents = new List<string>();
+        watcher.Appeared += (_, e) => watcherEvents.Add($"appeared:{e.Device.Id}");
+        watcher.Activated += (_, e) => watcherEvents.Add($"activated:{e.Device.Id}");
+        watcher.Deactivated += (_, e) => watcherEvents.Add($"deactivated:{e.Device.Id}");
+        watcher.Disappeared += (_, e) => watcherEvents.Add($"disappeared:{e.Device.Id}");
+
+        var trackerEvents = new List<string>();
+        tracker.Deactivated += (_, e) => trackerEvents.Add($"deactivated:{e.Before.Device!.Id}");
+        tracker.Disappeared += (_, e) => trackerEvents.Add($"disappeared:{e.Before.Device!.Id}");
+
+        await watcher.StartAsync();
+        Assert.True(tracker.IsActive);
+
+        monitor.SimulateDisconnect(btDevice);
+
+        Assert.Empty(watcherEvents);
+        Assert.Equal(["deactivated:BT\\1", "disappeared:BT\\1"], trackerEvents);
+        Assert.Equal(DeviceActivityStatus.Absent, tracker.ActivityStatus);
+
+        await watcher.DisposeAsync();
+    }
+
+    [Fact]
     public async Task DisappearedDevice_ThatWasNotActivated_DoesNotCascadeDeactivated()
     {
         var device = MakeDevice(id: "USB\\1", isActive: false);
