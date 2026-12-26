@@ -10,9 +10,6 @@ namespace Periphery.FlashAnything.Core;
 /// <summary>A bound probe-loop entry tracked by <see cref="FlashSessionCore"/>.</summary>
 internal readonly record struct BoundBridgeSession(int ProbeGeneration, DeviceId? LastDevice);
 
-/// <summary>An ownership token for a bootloader filter claimed by an in-flight app-mode flash.</summary>
-internal readonly record struct BootloaderClaim(long Token, DeviceFilter Filter);
-
 /// <summary>
 /// Immutable operational coordination state for <see cref="FlashAnythingService"/>.
 /// Holds no locks, no IO handles, no clocks, and no tasks.
@@ -47,11 +44,8 @@ internal sealed record FlashSessionState
     /// </summary>
     public ImmutableHashSet<DeviceId> ReopenWhenFlashed { get; init; } = ImmutableHashSet<DeviceId>.Empty;
 
-    /// <summary>Next unique token assigned to <see cref="ClaimedFilters"/>.</summary>
-    public long NextClaimToken { get; init; } = 1;
-
     /// <summary>Bootloader filters claimed by in-flight app-mode flashes.</summary>
-    public ImmutableArray<BootloaderClaim> ClaimedFilters { get; init; } = ImmutableArray<BootloaderClaim>.Empty;
+    public ImmutableList<DeviceFilter> ClaimedFilters { get; init; } = ImmutableList<DeviceFilter>.Empty;
 
     /// <summary>Monotonically increasing generation for bound-bridge probe loops.</summary>
     public int ProbeGeneration { get; init; }
@@ -364,13 +358,8 @@ internal static class FlashSessionCore
 
         if (!isActive)
         {
-            var next = state with
-            {
-                QueuedAutoflash = state.QueuedAutoflash.Remove(id),
-                ReopenWhenFlashed = state.FlashingNow.Contains(id)
-                    ? state.ReopenWhenFlashed
-                    : state.ReopenWhenFlashed.Remove(id),
-            };
+            var next = state with { QueuedAutoflash = state.QueuedAutoflash.Remove(id) };
+            (next, _) = ConsumeDeferredReopenIfIdle(next, id);
             return (next, new AutoflashDequeueDecision.Skip("target went inactive before flash"));
         }
 
@@ -391,14 +380,7 @@ internal static class FlashSessionCore
             return (state, false);
 
         var next = state with { QueuedAutoflash = state.QueuedAutoflash.Remove(id) };
-        if (next.FlashingNow.Contains(id) || !next.ReopenWhenFlashed.Contains(id))
-            return (next, false);
-
-        next = next with { ReopenWhenFlashed = next.ReopenWhenFlashed.Remove(id) };
-        if (next.Armed is { Repeat: RepeatMode.Silence } && next.FlashedThisSession.Contains(id))
-            return (next with { FlashedThisSession = next.FlashedThisSession.Remove(id) }, true);
-
-        return (next, false);
+        return ConsumeDeferredReopenIfIdle(next, id);
     }
 
     /// <summary>
@@ -418,7 +400,18 @@ internal static class FlashSessionCore
 
             var withoutQueued = state with { QueuedAutoflash = state.QueuedAutoflash.Remove(id) };
             if (withoutQueued.FlashingNow.Contains(id))
-                return (withoutQueued, FlashBeginDecision.AlreadyFlashing);
+            {
+                // An active flash (manual, or carried over from a previous arm session) already
+                // holds this device. Clear this session's dedupe and deferred-reopen marks so the
+                // target is not permanently suppressed once the active flash finishes (a stale
+                // session's EndFlash will not reopen the new session).
+                var released = withoutQueued with
+                {
+                    FlashedThisSession = withoutQueued.FlashedThisSession.Remove(id),
+                    ReopenWhenFlashed = withoutQueued.ReopenWhenFlashed.Remove(id),
+                };
+                return (released, FlashBeginDecision.AlreadyFlashing);
+            }
 
             return (withoutQueued with { FlashingNow = withoutQueued.FlashingNow.Add(id) },
                 FlashBeginDecision.Started);
@@ -428,6 +421,19 @@ internal static class FlashSessionCore
             return (state, FlashBeginDecision.AlreadyFlashing);
 
         return (state with { FlashingNow = state.FlashingNow.Add(id) }, FlashBeginDecision.Started);
+    }
+
+    private static (FlashSessionState State, bool ReopenedForRepeat) ConsumeDeferredReopenIfIdle(
+        FlashSessionState state, DeviceId id)
+    {
+        if (state.FlashingNow.Contains(id) || !state.ReopenWhenFlashed.Contains(id))
+            return (state, false);
+
+        var next = state with { ReopenWhenFlashed = state.ReopenWhenFlashed.Remove(id) };
+        if (next.Armed is { Repeat: RepeatMode.Silence } && next.FlashedThisSession.Contains(id))
+            return (next with { FlashedThisSession = next.FlashedThisSession.Remove(id) }, true);
+
+        return (next, false);
     }
 
     /// <summary>
@@ -473,36 +479,22 @@ internal static class FlashSessionCore
         return state.FlashingNow.Contains(id);
     }
 
-    /// <summary>Claims a bootloader filter for an in-flight app-mode flash, returning a unique release token.</summary>
-    public static (FlashSessionState State, long Token) ClaimBootloader(FlashSessionState state, DeviceFilter filter)
+    /// <summary>Claims a bootloader filter for an in-flight app-mode flash.</summary>
+    public static FlashSessionState ClaimBootloader(FlashSessionState state, DeviceFilter filter)
     {
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(filter);
 
-        long token = state.NextClaimToken;
-        var next = state with
-        {
-            NextClaimToken = token + 1,
-            ClaimedFilters = state.ClaimedFilters.Add(new BootloaderClaim(token, filter)),
-        };
-        return (next, token);
+        return state with { ClaimedFilters = state.ClaimedFilters.Add(filter) };
     }
 
-    /// <summary>Releases a bootloader filter claim by its unique token.</summary>
-    public static FlashSessionState ReleaseBootloader(FlashSessionState state, long token)
+    /// <summary>Releases one matching bootloader filter claim.</summary>
+    public static FlashSessionState ReleaseBootloader(FlashSessionState state, DeviceFilter filter)
     {
         ArgumentNullException.ThrowIfNull(state);
+        ArgumentNullException.ThrowIfNull(filter);
 
-        int idx = -1;
-        for (int i = 0; i < state.ClaimedFilters.Length; i++)
-        {
-            if (state.ClaimedFilters[i].Token == token)
-            {
-                idx = i;
-                break;
-            }
-        }
-        return idx < 0 ? state : state with { ClaimedFilters = state.ClaimedFilters.RemoveAt(idx) };
+        return state with { ClaimedFilters = state.ClaimedFilters.Remove(filter) };
     }
 
     /// <summary>Whether <paramref name="device"/> matches any bootloader filter claimed by an in-flight app-mode flash.</summary>
@@ -511,9 +503,9 @@ internal static class FlashSessionCore
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(device);
 
-        for (int i = 0; i < state.ClaimedFilters.Length; i++)
+        for (int i = 0; i < state.ClaimedFilters.Count; i++)
         {
-            if (state.ClaimedFilters[i].Filter.Matches(device))
+            if (state.ClaimedFilters[i].Matches(device))
                 return true;
         }
         return false;

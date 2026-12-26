@@ -115,11 +115,7 @@ public sealed class FlashAnythingService : IAsyncDisposable
     private readonly Dictionary<BridgeIdentity, SemaphoreSlim> _probeGates = new();
 
     /// <summary>Shell lifetime handle for one running probe loop.</summary>
-    private sealed class ProbeLoopHandle(CancellationTokenSource cts)
-    {
-        public CancellationTokenSource Cts { get; } = cts;
-        public Task Task { get; set; } = Task.CompletedTask;
-    }
+    private sealed record ProbeLoopHandle(CancellationTokenSource Cts, Task Task);
 
     /// <summary>Interval between probes on a live row. Overridable for tests.</summary>
     internal TimeSpan ProbeCadence { get; init; } = TimeSpan.FromSeconds(1);
@@ -653,8 +649,8 @@ public sealed class FlashAnythingService : IAsyncDisposable
             : new AppEvent.WaitingForBootloader(id)));
         // Claim the bootloader this entry reboots into for the whole flash, so its transient
         // appearance is neither surfaced as a separate target nor autoflashed.
-        long claimToken;
-        lock (_gate) (_session, claimToken) = FlashSessionCore.ClaimBootloader(_session, entry.ExpectedBootloader);
+        var bootloaderFilter = entry.ExpectedBootloader;
+        lock (_gate) _session = FlashSessionCore.ClaimBootloader(_session, bootloaderFilter);
         try
         {
             // Captured across flash attempts by the closure below: RunWithVerificationAsync's verify
@@ -740,7 +736,7 @@ public sealed class FlashAnythingService : IAsyncDisposable
         }
         finally
         {
-            lock (_gate) _session = FlashSessionCore.ReleaseBootloader(_session, claimToken);
+            lock (_gate) _session = FlashSessionCore.ReleaseBootloader(_session, bootloaderFilter);
         }
     }
 
@@ -816,25 +812,22 @@ public sealed class FlashAnythingService : IAsyncDisposable
     /// </summary>
     private async Task ArmAutoflashAsync(AppIntent.ArmAutoflash arm)
     {
-        // Every refusal below disarms as well as reporting, which AutoflashArmFailed does. A failed
-        // re-arm that left the previous session running would be the worst of both: the operator is
-        // told the arm failed while the old family, options and bindings keep flashing whatever
-        // appears. It also leaves the loaded image alone — a port that is absent or unidentifiable
-        // says nothing about the firmware.
+        // Invalidate any previous arm session immediately before awaiting StopProbeLoopsAsync so
+        // queued items and probe callbacks from the old session cannot fire during teardown or
+        // while validating the new arm. Every refusal below also leaves the session disarmed and
+        // preserves the loaded firmware image.
+        lock (_gate) _session = FlashSessionCore.Disarm(_session);
+
         if (CurrentPayload() is null)
         {
             await StopProbeLoopsAsync().ConfigureAwait(false);
-            EmitWithSession<object?>(
-                new AppEvent.AutoflashArmFailed("Load a firmware image before arming autoflash."),
-                s => (FlashSessionCore.Disarm(s), null));
+            Emit(new AppEvent.AutoflashArmFailed("Load a firmware image before arming autoflash."));
             return;
         }
         if (!TryBindBridges(arm, out var bridges, out string? bindError))
         {
             await StopProbeLoopsAsync().ConfigureAwait(false);
-            EmitWithSession<object?>(
-                new AppEvent.AutoflashArmFailed(bindError),
-                s => (FlashSessionCore.Disarm(s), null));
+            Emit(new AppEvent.AutoflashArmFailed(bindError ?? "Could not bind autoflash bridge."));
             return;
         }
 
@@ -958,38 +951,40 @@ public sealed class FlashAnythingService : IAsyncDisposable
             return;
         }
 
-        List<(BridgeIdentity Bridge, ProbeLoopHandle Handle, SerialProbeLoop Loop)> toStart;
+        List<BridgeIdentity> started;
         lock (_gate)
         {
             if (_session.Armed is not { } armed || !string.Equals(armed.Family, family, StringComparison.Ordinal))
                 return;
 
-            (_session, int generation) = FlashSessionCore.StartProbeLoops(_session, bridges);
-            toStart = new List<(BridgeIdentity, ProbeLoopHandle, SerialProbeLoop)>(bridges.Count);
+            int generation;
+            (_session, generation) = FlashSessionCore.StartProbeLoops(_session, bridges);
+            started = new List<BridgeIdentity>(bridges.Count);
             foreach (var bridge in bridges)
             {
                 if (!_probeGates.TryGetValue(bridge, out var gate))
                     _probeGates[bridge] = gate = new SemaphoreSlim(1, 1);
 
                 var cts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
-                var handle = new ProbeLoopHandle(cts);
+                var token = cts.Token;
                 var loop = new SerialProbeLoop(
                     bridge, ResolveBoundBridge, provider,
                     action => OnProbeAction(bridge, generation, action),
-                    (delay, token) => Task.Delay(delay, TimeProvider, token), ProbeCadence, StalledProbeCadence)
+                    (delay, ct) => Task.Delay(delay, TimeProvider, ct), ProbeCadence, StalledProbeCadence)
                 {
                     Gate = gate,
                 };
-                _probeLoops.Add(handle);
-                toStart.Add((bridge, handle, loop));
+                // Capture the token and start the loop task before publishing the handle so a
+                // concurrent StopProbeLoopsAsync can never observe a placeholder Task.CompletedTask
+                // and dispose cts before the lambda reads cts.Token.
+                var task = Task.Run(() => loop.RunAsync(token), CancellationToken.None);
+                _probeLoops.Add(new ProbeLoopHandle(cts, task));
+                started.Add(bridge);
             }
         }
 
-        foreach (var (bridge, handle, loop) in toStart)
-        {
-            handle.Task = Task.Run(() => loop.RunAsync(handle.Cts.Token), CancellationToken.None);
+        foreach (var bridge in started)
             _logger.LogInformation("Autoflash: probing {Bridge} every {Cadence}.", bridge, ProbeCadence);
-        }
     }
 
     /// <summary>

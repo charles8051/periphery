@@ -235,7 +235,8 @@ public class FlashSessionCoreTests
         Assert.IsType<AutoflashDequeueDecision.RejectStale>(
             FlashSessionCore.DequeueAutoflash(s, id, gen1, isActive: true).Decision);
 
-        (s, int gen2) = FlashSessionCore.Arm(s, PassiveConfig("FamilyB"));
+        int gen2;
+        (s, gen2) = FlashSessionCore.Arm(s, PassiveConfig("FamilyB"));
         Assert.NotEqual(gen1, gen2);
         Assert.False(FlashSessionCore.CanRecordAutoflashOutcome(s, gen1));
         Assert.True(FlashSessionCore.CanRecordAutoflashOutcome(s, gen2));
@@ -303,18 +304,85 @@ public class FlashSessionCoreTests
         (s, var manualDup) = FlashSessionCore.TryBeginFlash(s, id);
         Assert.Equal(FlashBeginDecision.AlreadyFlashing, manualDup);
 
-        // Queued autoflash is rejected and dequeued, while ReopenWhenFlashed stays for the active manual flash.
+        // Queued autoflash is rejected and releases its dedupe and deferred-reopen marks so the
+        // target is not permanently suppressed once the active flash finishes.
         (s, var autoDup) = FlashSessionCore.TryBeginFlash(s, id, gen);
         Assert.Equal(FlashBeginDecision.AlreadyFlashing, autoDup);
         Assert.DoesNotContain(id, s.QueuedAutoflash);
-        Assert.Contains(id, s.ReopenWhenFlashed);
+        Assert.DoesNotContain(id, s.FlashedThisSession);
+        Assert.DoesNotContain(id, s.ReopenWhenFlashed);
 
-        // Active manual flash finishes and honours the deferred reopen.
+        // Active manual flash finishes cleanly.
         (s, var ended) = FlashSessionCore.EndFlash(s, id);
-        Assert.True(ended.ReopenedForRepeat);
+        Assert.False(ended.ReopenedForRepeat);
         Assert.False(ended.RecordAutoflashOutcome);
         Assert.DoesNotContain(id, s.FlashingNow);
         Assert.DoesNotContain(id, s.FlashedThisSession);
+    }
+
+    [Fact]
+    public void TryBeginFlash_already_flashing_from_previous_session_does_not_suppress_new_session()
+    {
+        var id = new DeviceId("USB-CP210X-COM7");
+        var target = ProbeTarget(id);
+
+        // Session 1 starts flashing id.
+        var (s, gen1) = FlashSessionCore.Arm(FlashSessionState.Initial, ProbeConfig(RepeatMode.Silence));
+        (s, _) = FlashSessionCore.DecideAutoflash(s, target);
+        (s, var begin1) = FlashSessionCore.TryBeginFlash(s, id, gen1);
+        Assert.Equal(FlashBeginDecision.Started, begin1);
+
+        // Re-arm while session 1's flash is still in flight.
+        s = FlashSessionCore.Disarm(s);
+        int gen2;
+        (s, gen2) = FlashSessionCore.Arm(s, ProbeConfig(RepeatMode.None));
+
+        // Session 2 detects id, marks it flashed, and queues it; TryBeginFlash rejects it as AlreadyFlashing
+        // and must release session 2's dedupe mark.
+        (s, var enq2) = FlashSessionCore.DecideAutoflash(s, target);
+        Assert.IsType<AutoflashSessionDecision.Enqueue>(enq2);
+        (s, var begin2) = FlashSessionCore.TryBeginFlash(s, id, gen2);
+        Assert.Equal(FlashBeginDecision.AlreadyFlashing, begin2);
+        Assert.DoesNotContain(id, s.QueuedAutoflash);
+        Assert.DoesNotContain(id, s.FlashedThisSession);
+        Assert.DoesNotContain(id, s.ReopenWhenFlashed);
+
+        // Session 1 finishes (stale generation does not touch session 2).
+        (s, var ended1) = FlashSessionCore.EndFlash(s, id, gen1);
+        Assert.False(ended1.RecordAutoflashOutcome);
+        Assert.False(ended1.ReopenedForRepeat);
+
+        // Session 2 can now enqueue and flash id normally.
+        (s, var enq2Retry) = FlashSessionCore.DecideAutoflash(s, target);
+        Assert.IsType<AutoflashSessionDecision.Enqueue>(enq2Retry);
+        (s, var begin2Retry) = FlashSessionCore.TryBeginFlash(s, id, gen2);
+        Assert.Equal(FlashBeginDecision.Started, begin2Retry);
+    }
+
+    [Fact]
+    public void DequeueAutoflash_inactive_honors_deferred_repeat_reopen_only_when_pending()
+    {
+        var id = new DeviceId("USB-CP210X-COM7");
+        var target = ProbeTarget(id);
+
+        // With deferred repeat pending: skipping an inactive queued item reopens FlashedThisSession.
+        var (sRepeat, gen1) = FlashSessionCore.Arm(FlashSessionState.Initial, ProbeConfig(RepeatMode.Silence));
+        (sRepeat, _) = FlashSessionCore.DecideAutoflash(sRepeat, target);
+        (sRepeat, var deferred) = FlashSessionCore.ReopenOrDeferRepeat(sRepeat, id);
+        Assert.True(deferred.Deferred);
+        (sRepeat, var skip1) = FlashSessionCore.DequeueAutoflash(sRepeat, id, gen1, isActive: false);
+        Assert.IsType<AutoflashDequeueDecision.Skip>(skip1);
+        Assert.DoesNotContain(id, sRepeat.QueuedAutoflash);
+        Assert.DoesNotContain(id, sRepeat.ReopenWhenFlashed);
+        Assert.DoesNotContain(id, sRepeat.FlashedThisSession);
+
+        // Without deferred repeat pending: ADR-0088 keeps FlashedThisSession marked.
+        var (sNoRepeat, gen2) = FlashSessionCore.Arm(FlashSessionState.Initial, ProbeConfig(RepeatMode.Silence));
+        (sNoRepeat, _) = FlashSessionCore.DecideAutoflash(sNoRepeat, target);
+        (sNoRepeat, var skip2) = FlashSessionCore.DequeueAutoflash(sNoRepeat, id, gen2, isActive: false);
+        Assert.IsType<AutoflashDequeueDecision.Skip>(skip2);
+        Assert.DoesNotContain(id, sNoRepeat.QueuedAutoflash);
+        Assert.Contains(id, sNoRepeat.FlashedThisSession);
     }
 
     // ── Bridge binding & detection ownership ────────────────────────────────────
@@ -325,7 +393,8 @@ public class FlashSessionCoreTests
         var bridge = BridgeId();
         var devId = new DeviceId("USB-CP210X-COM7");
         var (s, armGen) = FlashSessionCore.Arm(FlashSessionState.Initial, ProbeConfig(RepeatMode.Silence, bridge));
-        (s, int probeGen) = FlashSessionCore.StartProbeLoops(s, ImmutableHashSet.Create(bridge));
+        int probeGen;
+        (s, probeGen) = FlashSessionCore.StartProbeLoops(s, ImmutableHashSet.Create(bridge));
         Assert.True(FlashSessionCore.IsArmedOnBridge(s, bridge));
 
         // Wrong generation is dropped.
@@ -358,7 +427,8 @@ public class FlashSessionCoreTests
         var bridge = BridgeId();
         var devId = new DeviceId("USB-CP210X-COM7");
         var (s, _) = FlashSessionCore.Arm(FlashSessionState.Initial, ProbeConfig(RepeatMode.Silence, bridge));
-        (s, int probeGen) = FlashSessionCore.StartProbeLoops(s, ImmutableHashSet.Create(bridge));
+        int probeGen;
+        (s, probeGen) = FlashSessionCore.StartProbeLoops(s, ImmutableHashSet.Create(bridge));
         (s, _) = FlashSessionCore.HandleProbeAction(s, bridge, probeGen, new ProbeRowAction.Detected(G431), devId);
         (s, _) = FlashSessionCore.DecideAutoflash(s, ProbeTarget(devId, bridge));
 
@@ -371,20 +441,19 @@ public class FlashSessionCoreTests
     }
 
     [Fact]
-    public void ClaimBootloader_tokens_isolate_concurrent_claims_for_same_filter()
+    public void ClaimBootloader_isolates_concurrent_claims_for_same_filter()
     {
         var filter = new DeviceFilter().WithUsbId("10C4", "EAC9");
         var boot = new DeviceInfo { Id = "boot-1", VendorId = new HardwareId(0x10C4), ProductId = new HardwareId(0xEAC9) };
 
-        var (s, tok1) = FlashSessionCore.ClaimBootloader(FlashSessionState.Initial, filter);
-        (s, long tok2) = FlashSessionCore.ClaimBootloader(s, filter);
-        Assert.NotEqual(tok1, tok2);
+        var s = FlashSessionCore.ClaimBootloader(FlashSessionState.Initial, filter);
+        s = FlashSessionCore.ClaimBootloader(s, filter);
         Assert.True(FlashSessionCore.IsClaimed(s, boot));
 
-        s = FlashSessionCore.ReleaseBootloader(s, tok1);
+        s = FlashSessionCore.ReleaseBootloader(s, filter);
         Assert.True(FlashSessionCore.IsClaimed(s, boot));
 
-        s = FlashSessionCore.ReleaseBootloader(s, tok2);
+        s = FlashSessionCore.ReleaseBootloader(s, filter);
         Assert.False(FlashSessionCore.IsClaimed(s, boot));
     }
 
