@@ -119,6 +119,12 @@ static class Core
                 .Distinct(),
         ];
 
+    // An import whose references nothing here reads: .props and .targets files are checked in Repository.Create.
+    public static bool HasOpaqueImport(string xml) =>
+        Regex
+            .Matches(Regex.Replace(xml, "<!--.*?-->", "", RegexOptions.Singleline), @"<Import\s[^>]*?Project\s*=\s*(?:""([^""]*)""|'([^']*)')")
+            .Any(m => !Regex.IsMatch(m.Groups[1].Value + m.Groups[2].Value, @"\.(props|targets)\b", RegexOptions.IgnoreCase));
+
     // Files that MSBuild, NuGet or the compiler picks up from a project's folder and every folder above it.
     public static bool IsBuildFile(string path) =>
         Regex.IsMatch(path, @"(^|/)(Directory\.[^/]*\.(props|targets|rsp)|nuget\.config|global\.json|\.editorconfig|\.globalconfig)$", RegexOptions.IgnoreCase);
@@ -213,12 +219,15 @@ record Repository(
         var paths = new Dictionary<string, IReadOnlyList<string>>();
         var refs = new Dictionary<string, IReadOnlyList<string>>();
         // References from a shared build file resolve against each importing project, so do not guess which.
-        var shared = blobs.Keys.Any(f => (f.EndsWith(".props") || f.EndsWith(".targets")) && read(f).Contains("<ProjectReference"));
+        var shared = blobs
+            .Keys.Where(f => f.EndsWith(".props") || f.EndsWith(".targets"))
+            .Select(read)
+            .Any(xml => xml.Contains("<ProjectReference") || Core.HasOpaqueImport(xml));
         var unresolved = new HashSet<string>();
         foreach (var project in projects)
         {
             var xml = read(project);
-            if (shared || Core.ProjectReferences(project, xml).Any(r => r is null || !projects.Contains(r)))
+            if (shared || Core.HasOpaqueImport(xml) || Core.ProjectReferences(project, xml).Any(r => r is null || !projects.Contains(r)))
                 unresolved.Add(project);
             paths[project] = Core.RelativePaths(project, xml);
             refs[project] = [.. paths[project].Concat(Core.ProjectReferences(project, xml).OfType<string>()).Where(projects.Contains).Distinct()];
@@ -541,6 +550,12 @@ static class SelfTest
         Check(!Skips("k", -1), "a pass from the future does not skip");
 
         Check(Core.Matches("**/*.md", "README.md") && Core.Matches("**/*.md", "a/b/c.md") && !Core.Matches("*.md", "a/b.md"), "globs");
+        Check(Core.HasOpaqueImport("""<Import Project="..\shared.projitems" Label="Shared" />"""), "an import of another kind is opaque");
+        Check(
+            !Core.HasOpaqueImport("""<Import Project="$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)../'))" />"""),
+            "importing the build file above is not opaque"
+        );
+        Check(!Core.HasOpaqueImport("""<Import Project="$(X)../a.props" /><!-- <Import Project="b.xml" /> -->"""), "a props import is not opaque");
         Check(Core.Normalize("a/../../b") is null, "a path above the repository is not an input");
 
         foreach (var failure in failures)
