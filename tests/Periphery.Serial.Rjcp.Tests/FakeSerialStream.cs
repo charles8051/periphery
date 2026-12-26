@@ -37,6 +37,11 @@ internal sealed class FakeSerialStream : Stream
         }
     }
 
+    private int _writes;
+
+    /// <summary>How many times <see cref="Write(byte[], int, int)"/> has been called.</summary>
+    public int WriteCount => Volatile.Read(ref _writes);
+
     /// <summary>When set, <see cref="Write(byte[], int, int)"/> throws this exception.</summary>
     public Exception? WriteException { get; set; }
 
@@ -96,6 +101,7 @@ internal sealed class FakeSerialStream : Stream
 
     public override void Write(byte[] buffer, int offset, int count)
     {
+        Interlocked.Increment(ref _writes);
         if (WriteException is not null) throw WriteException;
     }
     public override void Flush() { }

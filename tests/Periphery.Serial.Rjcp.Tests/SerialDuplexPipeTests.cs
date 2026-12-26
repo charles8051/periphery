@@ -128,19 +128,35 @@ public class SerialDuplexPipeTests
     }
 
     [Fact]
+    public async Task DisposeAsync_WithUnflushedOutput_DiscardsStagedBytesAndCompletesOutput()
+    {
+        var stream = new FakeSerialStream();
+        var pipe = new SerialDuplexPipe(stream);
+        await stream.Parked.WaitAsync(Token());
+
+        pipe.Output.GetMemory(4);
+        pipe.Output.Advance(4);
+
+        await pipe.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(0, stream.WriteCount);
+        Assert.Throws<InvalidOperationException>(() => pipe.Output.GetMemory());
+    }
+
+    [Fact]
     public async Task DisposeAsync_WhenOutputStreamIsClosed_StillCompletesDisposal()
     {
         var stream = new FakeSerialStream();
         var pipe = new SerialDuplexPipe(stream);
         await stream.Parked.WaitAsync(Token());
 
-        // Queue unflushed bytes so Output.CompleteAsync() attempts a write against the closed stream.
         pipe.Output.GetMemory(4);
         pipe.Output.Advance(4);
         stream.WriteException = new ObjectDisposedException("serialPort");
 
         await pipe.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
 
+        Assert.Equal(0, stream.WriteCount);
         Assert.Throws<InvalidOperationException>(() => pipe.Output.GetMemory());
     }
 }

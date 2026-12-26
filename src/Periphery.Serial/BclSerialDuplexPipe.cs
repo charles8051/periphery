@@ -201,38 +201,46 @@ public sealed class BclSerialDuplexPipe : IDuplexPipe, IAsyncDisposable
 
         try
         {
-            await _pumpTask.ConfigureAwait(false);
-        }
-        catch
-        {
-            // The pump faulted; already reported to the consumer through the pipe's
-            // completion. Disposal still has to complete Output, restore the port, and
-            // release _cts.
-        }
-
-        try
-        {
-            await Output.CompleteAsync().ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is IOException or InvalidOperationException or ObjectDisposedException)
-        {
-            // The underlying stream was already closed or faulted.
-        }
-
-        // The pump is now provably out of Read; SetCommTimeouts on a port with I/O in
-        // flight is not something to do on the way out.
-        if (_port is not null)
-        {
             try
             {
-                _port.ReadTimeout = _originalReadTimeout;
+                await _pumpTask.ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is InvalidOperationException or IOException or ObjectDisposedException)
+            catch
             {
-                // The caller closed or disposed the port first. Nothing left to restore.
+                // The pump faulted; already reported to the consumer through the pipe's
+                // completion. Disposal still has to complete Output, restore the port, and
+                // release _cts.
+            }
+
+            try
+            {
+                // Pass an exception so StreamPipeWriter discards any staged, unflushed bytes
+                // instead of transmitting a partial command during shutdown.
+                await Output.CompleteAsync(new ObjectDisposedException(nameof(BclSerialDuplexPipe)))
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException or InvalidOperationException or ObjectDisposedException)
+            {
+                // The underlying stream was already closed or faulted.
             }
         }
+        finally
+        {
+            // The pump is now provably out of Read; SetCommTimeouts on a port with I/O in
+            // flight is not something to do on the way out.
+            if (_port is not null)
+            {
+                try
+                {
+                    _port.ReadTimeout = _originalReadTimeout;
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or IOException or ObjectDisposedException)
+                {
+                    // The caller closed or disposed the port first. Nothing left to restore.
+                }
+            }
 
-        _cts.Dispose();
+            _cts.Dispose();
+        }
     }
 }

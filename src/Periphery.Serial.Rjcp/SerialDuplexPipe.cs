@@ -128,22 +128,30 @@ public sealed class SerialDuplexPipe : IDuplexPipe, IAsyncDisposable
 
         try
         {
-            await _pumpTask.ConfigureAwait(false);
-        }
-        catch
-        {
-            // Already reported to the consumer through the pipe's completion.
-        }
+            try
+            {
+                await _pumpTask.ConfigureAwait(false);
+            }
+            catch
+            {
+                // Already reported to the consumer through the pipe's completion.
+            }
 
-        try
-        {
-            await Output.CompleteAsync().ConfigureAwait(false);
+            try
+            {
+                // Pass an exception so StreamPipeWriter discards any staged, unflushed bytes
+                // instead of transmitting a partial command during shutdown.
+                await Output.CompleteAsync(new ObjectDisposedException(nameof(SerialDuplexPipe)))
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is IOException or InvalidOperationException or ObjectDisposedException)
+            {
+                // The underlying stream was already closed or faulted.
+            }
         }
-        catch (Exception ex) when (ex is IOException or InvalidOperationException or ObjectDisposedException)
+        finally
         {
-            // The underlying stream was already closed or faulted.
+            _cts.Dispose();
         }
-
-        _cts.Dispose();
     }
 }
