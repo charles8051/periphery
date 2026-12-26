@@ -116,7 +116,13 @@ internal sealed class FakeSyncSerialStream : Stream
     public override bool CanWrite => true;
     public override bool CanSeek => false;
 
-    public override void Write(byte[] buffer, int offset, int count) { }
+    /// <summary>When set, <see cref="Write(byte[], int, int)"/> throws this exception.</summary>
+    public Exception? WriteException { get; set; }
+
+    public override void Write(byte[] buffer, int offset, int count)
+    {
+        if (WriteException is not null) throw WriteException;
+    }
     public override void Flush() { }
 
     public override long Length => throw new NotSupportedException();

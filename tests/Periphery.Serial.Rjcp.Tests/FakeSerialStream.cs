@@ -17,7 +17,28 @@ internal sealed class FakeSerialStream : Stream
     private readonly TaskCompletionSource _parked =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    private int _reads;
+    private readonly List<(int Count, TaskCompletionSource Started)> _readWaiters = new();
+
     public FakeSerialStream(params byte[][] chunks) => _chunks = new Queue<byte[]>(chunks);
+
+    /// <summary>
+    /// Completes once <see cref="ReadAsync(byte[], int, int, CancellationToken)"/> has been
+    /// entered <paramref name="count"/> times.
+    /// </summary>
+    public Task ReadsStarted(int count)
+    {
+        lock (_readWaiters)
+        {
+            if (_reads >= count) return Task.CompletedTask;
+            var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _readWaiters.Add((count, started));
+            return started.Task;
+        }
+    }
+
+    /// <summary>When set, <see cref="Write(byte[], int, int)"/> throws this exception.</summary>
+    public Exception? WriteException { get; set; }
 
     /// <summary>
     /// Stands in for a driver that aborts a read for reasons of its own. When set, a
@@ -39,6 +60,12 @@ internal sealed class FakeSerialStream : Stream
         byte[] buffer, int offset, int count, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
+
+        lock (_readWaiters)
+        {
+            int reads = Interlocked.Increment(ref _reads);
+            _readWaiters.RemoveAll(w => w.Count <= reads && w.Started.TrySetResult());
+        }
 
         if (_chunks.Count > 0)
         {
@@ -67,7 +94,10 @@ internal sealed class FakeSerialStream : Stream
     public override bool CanWrite => true;
     public override bool CanSeek => false;
 
-    public override void Write(byte[] buffer, int offset, int count) { }
+    public override void Write(byte[] buffer, int offset, int count)
+    {
+        if (WriteException is not null) throw WriteException;
+    }
     public override void Flush() { }
 
     public override int Read(byte[] buffer, int offset, int count) =>

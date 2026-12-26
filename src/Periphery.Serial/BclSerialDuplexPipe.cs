@@ -31,10 +31,10 @@ namespace Periphery.Serial;
 /// <c>BytesToRead</c> are not used; both are unreliable in ways this library cannot work around.
 /// </para>
 /// <para>
-/// Cancellation is therefore observed at the top of the loop rather than inside a read.
-/// Consumers do not wait on the read — they wait on <see cref="Input"/>, and cancelling that is
-/// immediate. Only <see cref="DisposeAsync"/> sees the tick, and it bounds its wait rather than
-/// blocking on a read in flight.
+/// Cancellation is therefore observed at the top of the loop (and during a backpressured pipe
+/// flush) rather than inside a read. Consumers do not wait on the read — they wait on
+/// <see cref="Input"/>, and cancelling that is immediate. Only <see cref="DisposeAsync"/> sees
+/// the tick, and it waits for the pump to finish rather than abandoning a read in flight.
 /// </para>
 /// <para>
 /// Ported from <c>call-and-response</c> (commit <c>bb95838</c>, branch
@@ -63,7 +63,6 @@ public sealed class BclSerialDuplexPipe : IDuplexPipe, IAsyncDisposable
     private readonly Pipe _rxPipe = new();
     private readonly CancellationTokenSource _cts = new();
     private readonly Task _pumpTask;
-    private readonly TimeSpan _joinTimeout;
     private readonly SerialPort? _port;
     private readonly int _originalReadTimeout;
 
@@ -99,8 +98,6 @@ public sealed class BclSerialDuplexPipe : IDuplexPipe, IAsyncDisposable
 
         var stream = serialPort.BaseStream;
 
-        // One tick to notice cancellation, one for the read already in flight when it arrived.
-        _joinTimeout = tick + tick;
         Output = PipeWriter.Create(stream, new StreamPipeWriterOptions(leaveOpen: true));
         _pumpTask = StartPump(stream, _rxPipe.Writer, _cts.Token);
     }
@@ -114,7 +111,6 @@ public sealed class BclSerialDuplexPipe : IDuplexPipe, IAsyncDisposable
     {
         ArgumentNullException.ThrowIfNull(stream);
 
-        _joinTimeout = readTick + readTick;
         Output = PipeWriter.Create(stream, new StreamPipeWriterOptions(leaveOpen: true));
         _pumpTask = StartPump(stream, _rxPipe.Writer, _cts.Token);
     }
@@ -205,26 +201,22 @@ public sealed class BclSerialDuplexPipe : IDuplexPipe, IAsyncDisposable
 
         try
         {
-            await _pumpTask.WaitAsync(_joinTimeout).ConfigureAwait(false);
-        }
-        catch (TimeoutException)
-        {
-            // A read was still in flight past the fast path. Keep waiting for it to
-            // actually finish rather than abandoning the port mid-tick — see the remarks
-            // above.
-            try
-            {
-                await _pumpTask.ConfigureAwait(false);
-            }
-            catch
-            {
-                // Already reported to the consumer through the pipe's completion.
-            }
+            await _pumpTask.ConfigureAwait(false);
         }
         catch
         {
             // The pump faulted; already reported to the consumer through the pipe's
-            // completion. Disposal still has to restore the port and release _cts.
+            // completion. Disposal still has to complete Output, restore the port, and
+            // release _cts.
+        }
+
+        try
+        {
+            await Output.CompleteAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or ObjectDisposedException)
+        {
+            // The underlying stream was already closed or faulted.
         }
 
         // The pump is now provably out of Read; SetCommTimeouts on a port with I/O in

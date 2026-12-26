@@ -148,6 +148,61 @@ public class BclSerialDuplexPipeTests
         Assert.True(pipe.PumpCompletion.IsCompleted, "DisposeAsync returned while the read pump was still running.");
     }
 
+    [Fact]
+    public async Task DisposeAsync_WhenInputIsBackpressured_CompletesPromptlyAndCleanly()
+    {
+        // PipeOptions.Default pauses FlushAsync at 64 KiB (128 * 512 bytes). Script an extra
+        // chunk so the pump stays paused on backpressure rather than hitting idle timeouts.
+        const int chunkSize = 512;
+        const int pauseChunks = 128;
+        var steps = Enumerable.Range(0, pauseChunks + 1)
+            .Select(_ => Step.Data(new byte[chunkSize]))
+            .ToArray();
+        var stream = new FakeSyncSerialStream(Tick, steps);
+        var pipe = new BclSerialDuplexPipe(stream, Tick);
+
+        await stream.ReadsStarted(pauseChunks).WaitAsync(TimeSpan.FromSeconds(5));
+
+        await pipe.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.True(pipe.PumpCompletion.IsCompleted, "DisposeAsync returned while the read pump was still running.");
+
+        var read = await pipe.Input.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(read.IsCompleted);
+        Assert.Equal(pauseChunks * chunkSize, read.Buffer.Length);
+    }
+
+    [Fact]
+    public async Task DisposeAsync_CompletesOutput()
+    {
+        var stream = new FakeSyncSerialStream(Tick);
+        var pipe = new BclSerialDuplexPipe(stream, Tick);
+
+        await stream.ReadsStarted(2).WaitAsync(Token());
+        await pipe.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Throws<InvalidOperationException>(() => pipe.Output.GetMemory());
+    }
+
+    [Fact]
+    public async Task DisposeAsync_WhenOutputStreamIsClosed_StillCompletesDisposal()
+    {
+        var stream = new FakeSyncSerialStream(Tick);
+        var pipe = new BclSerialDuplexPipe(stream, Tick);
+
+        await stream.ReadsStarted(2).WaitAsync(Token());
+
+        // Queue unflushed bytes so Output.CompleteAsync() attempts a write against the closed stream.
+        pipe.Output.GetMemory(4);
+        pipe.Output.Advance(4);
+        stream.WriteException = new ObjectDisposedException("serialPort");
+
+        await pipe.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.True(pipe.PumpCompletion.IsCompleted);
+        Assert.Throws<InvalidOperationException>(() => pipe.Output.GetMemory());
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(-1)]      // SerialPort.InfiniteTimeout

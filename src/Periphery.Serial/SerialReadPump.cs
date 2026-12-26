@@ -110,7 +110,17 @@ internal static class SerialReadPump
                 readBuffer.AsSpan(0, bytesRead).CopyTo(writer.GetSpan(bytesRead));
                 writer.Advance(bytesRead);
 
-                var flush = await writer.FlushAsync(CancellationToken.None).ConfigureAwait(false);
+                FlushResult flush;
+                try
+                {
+                    flush = await writer.FlushAsync(token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    // Disposal cancelled the pump while the pipe was backpressured.
+                    break;
+                }
+
                 if (flush.IsCompleted || flush.IsCanceled) break;
             }
         }

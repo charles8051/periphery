@@ -135,6 +135,15 @@ public sealed class SerialDuplexPipe : IDuplexPipe, IAsyncDisposable
             // Already reported to the consumer through the pipe's completion.
         }
 
+        try
+        {
+            await Output.CompleteAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or ObjectDisposedException)
+        {
+            // The underlying stream was already closed or faulted.
+        }
+
         _cts.Dispose();
     }
 }
