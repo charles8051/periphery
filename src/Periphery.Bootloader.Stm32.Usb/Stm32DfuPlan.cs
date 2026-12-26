@@ -76,35 +76,50 @@ internal static class Stm32DfuPlan
         {
             // FirmwareImage carries segments without a separate entry point, and AN3156 section 5.5
             // Leave targets the Cortex-M vector-table base in internal flash (matching Stm32SerialPlan).
-            steps.Add(new DfuStep.Leave(SelectJumpAddress(image)));
+            steps.Add(new DfuStep.Leave(SelectJumpAddress(image, options)));
         }
 
         return steps.ToImmutable();
     }
 
-    // Ignore empty segments so we never SetAddress to one or jump into erased flash on an empty/erase-only
-    // image. Prefer the lowest non-empty segment at or above STM32 internal flash base (0x08000000) so
-    // auxiliary low-address segments do not override the vector table; fall back to the lowest non-empty
-    // segment only when all non-empty segments sit below FlashBase.
-    private static uint? SelectJumpAddress(FirmwareImage image)
+    // Prefer an explicit FlashOptions.JumpAddress. Otherwise skip empty segments so we never
+    // SetAddress to one or jump into erased flash. A single non-empty segment is unambiguous; for
+    // multi-segment images, select the canonical STM32 internal flash base (0x08000000) when a
+    // non-empty segment starts there, and reject sparse multi-segment images with no segment at
+    // FlashBase rather than guessing a vector table.
+    private static uint? SelectJumpAddress(FirmwareImage image, FlashOptions options)
     {
+        if (options.JumpAddress is { } explicitAddress)
+            return explicitAddress;
+
         if (image.Segments.IsDefaultOrEmpty)
             return null;
 
-        uint? lowestFlash = null;
-        uint? lowestAny = null;
+        int nonEmptyCount = 0;
+        uint singleAddress = 0;
+        bool hasFlashBase = false;
         foreach (var segment in image.Segments)
         {
             if (segment.Data.Length == 0)
                 continue;
 
-            if (lowestAny is null || segment.Address < lowestAny.Value)
-                lowestAny = segment.Address;
-
-            if (segment.Address >= FlashBase && (lowestFlash is null || segment.Address < lowestFlash.Value))
-                lowestFlash = segment.Address;
+            nonEmptyCount++;
+            singleAddress = segment.Address;
+            if (segment.Address == FlashBase)
+                hasFlashBase = true;
         }
 
-        return lowestFlash ?? lowestAny;
+        if (nonEmptyCount == 0)
+            return null;
+
+        if (nonEmptyCount == 1)
+            return singleAddress;
+
+        if (hasFlashBase)
+            return FlashBase;
+
+        throw new Stm32DfuException(
+            $"multi-segment image has {nonEmptyCount} non-empty segments and none at 0x{FlashBase:X8}, " +
+            "so the vector-table jump target is ambiguous. Set FlashOptions.JumpAddress or LeaveAfterFlash = false.");
     }
 }

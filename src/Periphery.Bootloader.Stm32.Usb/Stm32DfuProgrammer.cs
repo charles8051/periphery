@@ -234,7 +234,8 @@ public sealed class Stm32DfuProgrammer : IFirmwareProgrammer
                 return;
 
             TimeSpan elapsed = _timeProvider.GetElapsedTime(started);
-            if (elapsed >= MaxBusyWait)
+            TimeSpan remaining = MaxBusyWait - elapsed;
+            if (remaining <= TimeSpan.Zero)
                 throw new Stm32DfuException(
                     $"device stayed in dfuDNBUSY for {elapsed} after {poll} GETSTATUS polls " +
                     $"(limit {MaxBusyWait}, block {blockNum}).",
@@ -254,7 +255,9 @@ public sealed class Stm32DfuProgrammer : IFirmwareProgrammer
                 zeroTimeoutPolls = 0;
             }
 
-            await Task.Delay(status.PollTimeout, _timeProvider, ct).ConfigureAwait(false);
+            TimeSpan delay = status.PollTimeout > remaining ? remaining : status.PollTimeout;
+            if (delay > TimeSpan.Zero)
+                await Task.Delay(delay, _timeProvider, ct).ConfigureAwait(false);
         }
     }
 

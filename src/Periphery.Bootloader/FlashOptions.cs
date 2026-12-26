@@ -15,6 +15,13 @@ public sealed record FlashOptions
     /// <summary>Leave the bootloader and start the application after a successful flash.</summary>
     public bool LeaveAfterFlash { get; init; } = true;
 
+    /// <summary>
+    /// Explicit jump / vector-table address to use when leaving the bootloader after flashing.
+    /// Required for sparse multi-segment images whose vector table is not at the flash base;
+    /// when <see langword="null"/>, the programmer infers the address where unambiguous.
+    /// </summary>
+    public uint? JumpAddress { get; init; }
+
     /// <summary>The default options: verify, auto-erase, leave after flash.</summary>
     public static FlashOptions Default { get; } = new();
 }

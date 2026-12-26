@@ -364,6 +364,50 @@ public class Stm32DfuProgrammerTests
         Assert.Contains("USB disconnected before leave", result.Error);
     }
 
+    [Fact]
+    public async Task FlashAsync_uses_explicit_jump_address_for_sparse_multi_segment_image()
+    {
+        var fake = new FakeStm32DfuTransport { UploadResponse = new byte[16] };
+        var prog = Stm32DfuProgrammer.CreateForTest(Device(), fake, transferSize: 2048);
+        var image = FirmwareImage.FromSegments(new[]
+        {
+            new FirmwareSegment(0x08002000, new byte[16]),
+            new FirmwareSegment(0x08004000, new byte[16]),
+        });
+
+        var result = await prog.FlashAsync(
+            FirmwarePayload.FromImage(image, FirmwareFormat.IntelHex),
+            FlashOptions.Default with { JumpAddress = 0x08004000u });
+
+        Assert.True(result.Success);
+        Assert.True(fake.Downloads.Count >= 2);
+        var leaveSetAddress = fake.Downloads[^2];
+        Assert.Equal((ushort)0, leaveSetAddress.Block);
+        Assert.Equal(new byte[] { 0x21, 0x00, 0x40, 0x00, 0x08 }, leaveSetAddress.Data);
+        Assert.Equal((ushort)0, fake.Downloads[^1].Block);
+        Assert.Empty(fake.Downloads[^1].Data);
+    }
+
+    [Fact]
+    public async Task FlashAsync_caps_busy_delay_to_remaining_max_busy_wait_budget()
+    {
+        var clock = new TimerSignalingFakeTimeProvider();
+        var fake = new FakeStm32DfuTransport()
+            .Ok(DfuState.DfuIdle)                                                        // EnsureIdle
+            .Ok(DfuState.DfuDnbusy, TimeSpan.FromMinutes(2))                             // exceeds 30s budget
+            .Ok(DfuState.DfuDnbusy, TimeSpan.FromMinutes(2));                            // still busy at 30s
+        var prog = Stm32DfuProgrammer.CreateForTest(Device(), fake, transferSize: 2048, timeProvider: clock);
+        var payload = FirmwarePayload.FromImage(FirmwareImage.FromBytes(0x08000000, new byte[16]), FirmwareFormat.RawBinary);
+
+        var result = await clock.RunAdvancingAsync(() =>
+            prog.FlashAsync(payload, FlashOptions.Default with { Erase = EraseMode.None, Verify = false, LeaveAfterFlash = false }));
+
+        Assert.False(result.Success);
+        Assert.Contains("dfuDNBUSY", result.Error);
+        Assert.Equal(new[] { Stm32DfuProgrammer.MaxBusyWait }, clock.ArmedDueTimes);
+        Assert.Equal(3, fake.GetStatusCalls);
+    }
+
     private sealed class TestProgress(Action<FlashProgress> onReport) : IProgress<FlashProgress>
     {
         public void Report(FlashProgress value) => onReport(value);
