@@ -86,6 +86,7 @@ public sealed partial class CameraSession : IAsyncDisposable
     private CancellationTokenSource? _producerCts;
     private Exception? _captureFault;
     private int _captureMode; // 0=Idle, 1=Streaming, 2=Pull
+    private long _captureGeneration;
 
     /// <summary>
     /// Serialises the producer lifecycle. Producer <em>start</em>
@@ -224,7 +225,7 @@ public sealed partial class CameraSession : IAsyncDisposable
         // producer creation under _stopLock, rolls back on failure or racing
         // dispose, and returns the channel local so a concurrent stop can never
         // null it out from under the read loop.
-        var channel = await StartCaptureInternalAsync(mode: 1, backendCt: ct, producerCt: ct)
+        var (channel, generation) = await StartCaptureInternalAsync(mode: 1, backendCt: ct, producerCt: ct)
             .ConfigureAwait(false);
 
         var effectiveOptions = options ?? new CameraCaptureOptions();
@@ -261,7 +262,7 @@ public sealed partial class CameraSession : IAsyncDisposable
         }
         finally
         {
-            await StopProducerAsync(expectedMode: 1).ConfigureAwait(false);
+            await StopProducerAsync(expectedMode: 1, expectedGeneration: generation).ConfigureAwait(false);
         }
     }
 
@@ -394,8 +395,11 @@ public sealed partial class CameraSession : IAsyncDisposable
             throw new InvalidOperationException(
                 "Cannot call StopCaptureAsync while a CaptureAsync stream is active. Cancel the CaptureAsync enumeration instead.");
 
-        await StopProducerAsync(expectedMode: 2).ConfigureAwait(false);
+        long generation = Volatile.Read(ref _captureGeneration);
+        await StopProducerAsync(expectedMode: 2, expectedGeneration: generation).ConfigureAwait(false);
     }
+
+    internal long CaptureGeneration => Volatile.Read(ref _captureGeneration);
 
     // ── Producer loop ──────────────────────────────────────────────────
 
@@ -415,7 +419,7 @@ public sealed partial class CameraSession : IAsyncDisposable
     /// it had started) and releasing <paramref name="mode"/> so the session never
     /// wedges with <see cref="IsCapturing"/> stuck true.
     /// </remarks>
-    private async Task<Channel<LeasedCameraFrame>> StartCaptureInternalAsync(
+    private async Task<(Channel<LeasedCameraFrame> Channel, long Generation)> StartCaptureInternalAsync(
         int mode, CancellationToken backendCt, CancellationToken producerCt)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
@@ -459,6 +463,13 @@ public sealed partial class CameraSession : IAsyncDisposable
                 },
                 itemDropped: OnFrameEvicted);
 
+            // Clear any prior capture fault and advance the generation BEFORE
+            // starting the producer thread. Otherwise a fast producer that
+            // faults immediately on its first read can write _captureFault
+            // before this method resets it to null, silently dropping the fault.
+            Volatile.Write(ref _captureFault, null);
+            long generation = Interlocked.Increment(ref _captureGeneration);
+
             // LongRunning gives the producer its own dedicated thread instead
             // of a thread-pool slot. Critical for backends like MF whose source
             // reader is single-threaded — every call to ReadRawFrameAsync runs
@@ -472,11 +483,10 @@ public sealed partial class CameraSession : IAsyncDisposable
 
             _producerCts = cts;
             _channel = channel;
-            _captureFault = null;
             _producerTask = producerTask;
             published = true;
 
-            return channel;
+            return (channel, generation);
         }
         catch
         {
@@ -732,7 +742,7 @@ public sealed partial class CameraSession : IAsyncDisposable
             LogFrameDropped(_logger, dropped, Options.ExhaustionPolicy, _pool.OutstandingLeases);
     }
 
-    private async Task StopProducerAsync(int? expectedMode = null)
+    internal async Task StopProducerAsync(int? expectedMode = null, long? expectedGeneration = null)
     {
         // _stopLock serialises this method against (a) the other stop callers —
         // CaptureAsync's finally (producer-driven), DisposeAsync and
@@ -745,6 +755,8 @@ public sealed partial class CameraSession : IAsyncDisposable
         try
         {
             if (expectedMode is int mode && Volatile.Read(ref _captureMode) != mode)
+                return;
+            if (expectedGeneration is long gen && Volatile.Read(ref _captureGeneration) != gen)
                 return;
 
             // Atomic claim under the lock: take ownership of each producer

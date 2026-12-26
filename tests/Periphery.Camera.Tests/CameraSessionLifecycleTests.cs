@@ -110,6 +110,38 @@ public sealed class CameraSessionLifecycleTests
         Assert.False(session.IsCapturing);
     }
 
+    [Fact]
+    public async Task StopProducerAsync_StaleGeneration_DoesNotStopRestartedPullCapture()
+    {
+        var inner = new InMemoryCameraBackend();
+        var backend = new HookedBackend(inner);
+        await using var session = await CreateSessionAsync(backend);
+
+        await session.StartCaptureAsync();
+        long gen1 = session.CaptureGeneration;
+        await session.StopCaptureAsync();
+        Assert.Equal(1, backend.StopCaptureCalls);
+
+        await session.StartCaptureAsync();
+        Assert.True(session.IsCapturing);
+        Assert.True(inner.IsCapturing);
+        Assert.NotEqual(gen1, session.CaptureGeneration);
+
+        // A delayed stop carrying capture #1's mode and generation must not tear down capture #2.
+        await session.StopProducerAsync(expectedMode: 2, expectedGeneration: gen1);
+        Assert.True(session.IsCapturing);
+        Assert.True(inner.IsCapturing);
+        Assert.Equal(1, backend.StopCaptureCalls);
+
+        using var frame = await session.ReadFrameAsync();
+        Assert.Equal(640, frame.Width);
+
+        await session.StopCaptureAsync();
+        Assert.False(session.IsCapturing);
+        Assert.False(inner.IsCapturing);
+        Assert.Equal(2, backend.StopCaptureCalls);
+    }
+
     // ── Bug 3: Start-vs-dispose mutual exclusion & shared DisposeTask ──
 
     [Fact]
