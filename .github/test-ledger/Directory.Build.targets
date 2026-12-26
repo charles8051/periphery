@@ -1,0 +1,3 @@
+<Project>
+  <!-- Stops the repository settings above from applying to test-ledger.cs. -->
+</Project>
