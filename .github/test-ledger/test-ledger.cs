@@ -112,7 +112,7 @@ static class Core
     public static IReadOnlyList<string?> ProjectReferences(string projectPath, string xml) =>
         [
             .. Regex
-                .Matches(Regex.Replace(xml, "<!--.*?-->", "", RegexOptions.Singleline), @"<ProjectReference\s[^>]*?Include\s*=\s*(?:""([^""]*)""|'([^']*)')")
+                .Matches(Regex.Replace(xml, "<!--.*?-->", "", RegexOptions.Singleline), @"<ProjectReference\s(?:[^>""']|""[^""]*""|'[^']*')*?Include\s*=\s*(?:""([^""]*)""|'([^']*)')")
                 .SelectMany(m => (m.Groups[1].Value + m.Groups[2].Value).Split(';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
                 .Select(p => Regex.Replace(p, @"^\$\(MSBuild(ThisFile|Project)Directory\)[\\/]?", ""))
                 .Select(p => p.IndexOfAny(['$', '*', '?', '@', '%']) >= 0 ? null : Normalize(Folder(projectPath) + "/" + p))
@@ -122,8 +122,8 @@ static class Core
     // An import whose references nothing here reads: .props and .targets files are checked in Repository.Create.
     public static bool HasOpaqueImport(string xml) =>
         Regex
-            .Matches(Regex.Replace(xml, "<!--.*?-->", "", RegexOptions.Singleline), @"<Import\s[^>]*?Project\s*=\s*(?:""([^""]*)""|'([^']*)')")
-            .Any(m => !Regex.IsMatch(m.Groups[1].Value + m.Groups[2].Value, @"\.(props|targets)(?![\w.])", RegexOptions.IgnoreCase));
+            .Matches(Regex.Replace(xml, "<!--.*?-->", "", RegexOptions.Singleline), @"<Import\s(?:[^>""']|""[^""]*""|'[^']*')*?Project\s*=\s*(?:""([^""]*)""|'([^']*)')")
+            .Any(m => !Regex.IsMatch(m.Groups[1].Value + m.Groups[2].Value, @"\.(props|targets)('.*\)\))?$", RegexOptions.IgnoreCase));
 
     // Files that MSBuild, NuGet or the compiler picks up from a project's folder and every folder above it.
     public static bool IsBuildFile(string path) =>
@@ -551,7 +551,8 @@ static class SelfTest
 
         Check(Core.Matches("**/*.md", "README.md") && Core.Matches("**/*.md", "a/b/c.md") && !Core.Matches("*.md", "a/b.md"), "globs");
         Check(Core.HasOpaqueImport("""<Import Project="..\shared.projitems" Label="Shared" />"""), "an import of another kind is opaque");
-        Check(Core.HasOpaqueImport("""<Import Project="a.props.xml" />"""), "only the last extension counts");
+        foreach (var import in new[] { "a.props.xml", "a.props/b.proj", "a.props-old", "a.props$(Suffix)" })
+            Check(Core.HasOpaqueImport($"""<Import Label="x > y" Project="{import}" />"""), $"{import} is opaque");
         Check(
             !Core.HasOpaqueImport("""<Import Project="$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)../'))" />"""),
             "importing the build file above is not opaque"
