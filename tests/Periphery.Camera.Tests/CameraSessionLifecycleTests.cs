@@ -176,6 +176,31 @@ public sealed class CameraSessionLifecycleTests
         Assert.Equal(1, backend.StopCaptureCalls);
     }
 
+    [Fact]
+    public async Task StopCaptureAsync_WhenIdle_ReturnsImmediatelyWithoutAffectingSubsequentCapture()
+    {
+        var inner = new InMemoryCameraBackend();
+        var backend = new HookedBackend(inner);
+        await using var session = await CreateSessionAsync(backend);
+
+        var stopTask = session.StopCaptureAsync();
+        Assert.True(stopTask.IsCompletedSuccessfully);
+        await stopTask;
+
+        Assert.Equal(0, backend.StopCaptureCalls);
+
+        await session.StartCaptureAsync();
+        Assert.True(session.IsCapturing);
+        Assert.True(inner.IsCapturing);
+
+        using var frame = await session.ReadFrameAsync();
+        Assert.Equal(640, frame.Width);
+
+        await session.StopCaptureAsync();
+        Assert.False(session.IsCapturing);
+        Assert.Equal(1, backend.StopCaptureCalls);
+    }
+
     // ── Bug 3: Start-vs-dispose mutual exclusion & shared DisposeTask ──
 
     [Fact]
