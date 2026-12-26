@@ -14,6 +14,16 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      force:
+        description: 'Run every test, including those whose inputs already passed'
+        type: boolean
+        default: false
+
+# actions: read is for the test ledger, which is stored as workflow artifacts.
+permissions:
+  contents: read
+  actions: read
 
 env:
   DOTNET_SKIP_FIRST_TIME_EXPERIENCE: true
@@ -39,17 +49,43 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
+      # Selects the tests whose inputs have not already passed (.github/test-ledger).
+      - name: Plan
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          dotnet run .github/test-ledger/test-ledger.cs -- selftest
+          dotnet run .github/test-ledger/test-ledger.cs -- plan --leg linux ${{ inputs.force && '--force' || '' }}
+
       - name: Restore
-        run: dotnet restore Periphery.slnx
+        if: steps.plan.outputs.any == 'true'
+        run: dotnet restore .test-ledger/selected.slnx
 
       - name: Build
-        run: dotnet build Periphery.slnx --configuration Release --no-restore -p:PeripheryLocalFeedDisable=true
+        if: steps.plan.outputs.any == 'true'
+        run: dotnet build .test-ledger/selected.slnx --configuration Release --no-restore -p:PeripheryLocalFeedDisable=true
 
       - name: Test (unit)
-        run: dotnet test Periphery.slnx --configuration Release --no-build --filter "Category!=Integration" --logger "trx;LogFileName=test-linux.trx"
+        if: steps.plan.outputs.any == 'true'
+        run: dotnet test .test-ledger/selected.slnx --configuration Release --no-build --filter "Category!=Integration" --logger "trx;LogFileName=test-linux.trx"
+
+      - name: Record the pass
+        run: dotnet run .github/test-ledger/test-ledger.cs -- record
+
+      - name: Upload the test ledger
+        # Without it the next run repeats these tests. That is no reason to fail this one.
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-ledger-linux
+          path: .test-ledger/ledger.json
+          include-hidden-files: true
+          overwrite: true
+          retention-days: 7
 
       - name: Upload test results
-        if: always()
+        if: always() && steps.plan.outputs.any == 'true'
         # Diagnostic only — an upload failure (e.g. the account-wide artifact
         # storage quota) must not fail the job and red-X an otherwise green run.
         continue-on-error: true
@@ -59,6 +95,7 @@ jobs:
           path: "**/test-*.trx"
           retention-days: 14
 
+  # Runs every test and keeps no ledger: a fork's results are not trusted elsewhere.
   build-test-linux-fork:
     # Fork pull requests. Same checks on a GitHub-hosted runner, so an outside
     # contributor gets a real result instead of a check that never clears.

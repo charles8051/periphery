@@ -633,6 +633,17 @@ SetupAPI enumeration. Run the latter with `dotnet test --filter "Category=Integr
 | **peanut-gallery.yml** | PR opened/reopened/synchronize/ready, PR comments | Self-hosted Linux | Persona-driven automated PR review |
 | **metrics-report.yml** | Daily cron (13:00 UTC), manual dispatch | Self-hosted Linux | Trailing-7-day Peanut Gallery metrics posted to the tracking issue |
 
+**Skipping tests that already passed (`.github/test-ledger/`):**
+
+`linux-ci.yml` and `macos-ci.yml` build and test only the projects whose inputs have not already passed on that
+platform. The planner hashes everything that can affect a test project: its files, its project references, shared
+files such as `Directory.Build.props`, the workflow, and the .NET SDK. A green job uploads those hashes as an
+artifact, and a later job skips the projects whose hash it finds there. A pass counts for 7 days. Fork PRs run
+everything, and their results are never reused. To run everything, dispatch the workflow with `force` ticked.
+
+A test that reads files outside its own project needs a `reads` entry in `config.json`. Without one, a test project
+that looks for the repository root is retested on every change.
+
 **macOS CI Workflow (`macos-ci.yml`):**
 
 `macos-latest` is a **hosted** runner. It billed at a 10× minute multiplier while this
