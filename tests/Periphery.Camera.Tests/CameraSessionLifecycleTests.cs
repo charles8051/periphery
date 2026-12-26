@@ -454,6 +454,44 @@ public sealed class CameraSessionLifecycleTests
     }
 
     [Fact]
+    public async Task CameraDevice_DisposeAsync_HungConfigure_AbandonsWithinBudgetAndDisposesWhenUnblocked()
+    {
+        var time = new TimerSignalingFakeTimeProvider();
+        var inner = new InMemoryCameraBackend();
+        var backend = new HookedBackend(inner);
+        var configureEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var configureGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        backend.OnConfigure = async _ =>
+        {
+            configureEntered.TrySetResult();
+            await configureGate.Task;
+        };
+
+        var deviceId = $"TEST\\CAM\\BOUNDED-{Guid.NewGuid():N}";
+        await backend.OpenAsync(CancellationToken.None);
+        var device = new CameraDevice(TestHelpers.CreateDeviceInfo(deviceId), backend, timeProvider: time);
+
+        var openTask = device.OpenSessionAsync(TestHelpers.DefaultConfig);
+        await configureEntered.Task.WaitAsync(Patience);
+
+        var disposeTask = device.DisposeAsync().AsTask();
+        await TestHelpers.TimerArmedAsync(time, BoundedTeardown.BackendDisposeBudget);
+        time.Advance(BoundedTeardown.BackendDisposeBudget);
+
+        await disposeTask.WaitAsync(Patience);
+        Assert.Equal(0, backend.DisposeCalls);
+        Assert.NotNull(PendingTeardowns.Find(device.DeviceInfo.Id));
+
+        configureGate.SetResult();
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => openTask.WaitAsync(Patience));
+        await PendingTeardowns.WhenClearedAsync(device.DeviceInfo.Id).WaitAsync(Patience);
+        Assert.Equal(1, backend.DisposeCalls);
+        Assert.Null(PendingTeardowns.Find(device.DeviceInfo.Id));
+    }
+
+    [Fact]
     public async Task CameraDevice_DisposeAsync_ConcurrentCallers_AwaitSameBackendDispose()
     {
         var inner = new InMemoryCameraBackend();

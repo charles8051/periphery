@@ -223,6 +223,10 @@ public sealed class CameraDevice : IAsyncDisposable
             PendingTeardowns.AdmitOrThrow(DeviceInfo.Id, (ILogger?)logger ?? _logger);
 
             await _backend.ConfigureAsync(configuration, ct).ConfigureAwait(false);
+            // If this device was disposed while Configure was in flight (including if
+            // that disposal overran its budget and registered in PendingTeardowns),
+            // report ObjectDisposedException rather than a pending-teardown refusal.
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
             // Recheck after Configure, the one device access this path makes, so a
             // teardown that abandoned during it does not leave a session running on
             // a contended backend (issue #123 review).
@@ -376,18 +380,25 @@ public sealed class CameraDevice : IAsyncDisposable
         }
     }
 
-    private async Task DisposeCoreAsync()
-    {
-        await _lifecycleLock.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            await DisposeBackendBoundedAsync(_backend, DeviceInfo.Id, _logger, _timeProvider).ConfigureAwait(false);
-        }
-        finally
-        {
-            _lifecycleLock.Release();
-        }
-    }
+    private Task DisposeCoreAsync() =>
+        BoundedTeardown.RunOrAbandonAsync(
+            async () =>
+            {
+                await _lifecycleLock.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    await _backend.DisposeAsync().ConfigureAwait(false);
+                }
+                finally
+                {
+                    _lifecycleLock.Release();
+                }
+            },
+            BoundedTeardown.BackendDisposeBudget,
+            DeviceInfo.Id,
+            BoundedTeardown.Steps.BackendDispose,
+            _logger,
+            _timeProvider);
 
     /// <summary>
     /// Disposes a backend within <see cref="BoundedTeardown.BackendDisposeBudget"/>.
