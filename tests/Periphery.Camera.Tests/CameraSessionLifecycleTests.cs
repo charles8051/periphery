@@ -448,7 +448,9 @@ public sealed class CameraSessionLifecycleTests
 
         await Assert.ThrowsAsync<ObjectDisposedException>(() => openTask.WaitAsync(Patience));
         await disposeTask.WaitAsync(Patience);
+        Assert.False(device.HasActiveSession);
         Assert.True(inner.IsDisposed);
+        Assert.Equal(1, backend.DisposeCalls);
     }
 
     [Fact]

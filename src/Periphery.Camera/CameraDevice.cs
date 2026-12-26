@@ -35,6 +35,8 @@ public sealed class CameraDevice : IAsyncDisposable
     private int _hasActiveSession;
     private bool _disposed;
 
+    internal bool HasActiveSession => Volatile.Read(ref _hasActiveSession) != 0;
+
     internal CameraDevice(
         DeviceInfo deviceInfo, ICameraBackend backend, ILogger? logger = null, TimeProvider? timeProvider = null)
     {
@@ -226,10 +228,13 @@ public sealed class CameraDevice : IAsyncDisposable
             // a contended backend (issue #123 review).
             PendingTeardowns.ThrowIfPending(DeviceInfo.Id);
 
-            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
-
-            var session = new CameraSession(
-                this, ownsDevice: false, _backend, configuration, options ?? new(), logger, timeProvider ?? _timeProvider);
+            CameraSession session;
+            lock (_disposeLock)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                session = new CameraSession(
+                    this, ownsDevice: false, _backend, configuration, options ?? new(), logger, timeProvider ?? _timeProvider);
+            }
             session.LogSessionOpened();
             return session;
         }
@@ -335,14 +340,39 @@ public sealed class CameraDevice : IAsyncDisposable
 
     public ValueTask DisposeAsync()
     {
+        TaskCompletionSource? owner = null;
+        Task task;
         lock (_disposeLock)
         {
             if (_disposeTask is null)
             {
                 Volatile.Write(ref _disposed, true);
-                _disposeTask = DisposeCoreAsync();
+                owner = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _disposeTask = owner.Task;
             }
-            return new ValueTask(_disposeTask);
+            task = _disposeTask;
+        }
+
+        if (owner is not null)
+            _ = RunDisposeCoreAsync(owner);
+
+        return new ValueTask(task);
+    }
+
+    private async Task RunDisposeCoreAsync(TaskCompletionSource completion)
+    {
+        try
+        {
+            await DisposeCoreAsync().ConfigureAwait(false);
+            completion.TrySetResult();
+        }
+        catch (OperationCanceledException ex)
+        {
+            completion.TrySetCanceled(ex.CancellationToken);
+        }
+        catch (Exception ex)
+        {
+            completion.TrySetException(ex);
         }
     }
 
