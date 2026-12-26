@@ -33,4 +33,8 @@
     <ProjectReference Include="..\Periphery.FlashAnything.Cli.Core\Periphery.FlashAnything.Cli.Core.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Periphery.FlashAnything.Tests" />
+  </ItemGroup>
+
 </Project>

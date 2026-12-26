@@ -105,7 +105,7 @@ public class ParallelFlashTests
             await WaitUntil(svc, s => s.AutoflashTally.Flashed >= 2);
 
             Assert.Equal(2, svc.State.AutoflashTally.Flashed);             // both did flash...
-            Assert.Equal(1, ServiceInternals.AutoflashWorkerCount(svc));   // ...from a pool of one
+            Assert.Equal(1, svc.AutoflashWorkerCount);   // ...from a pool of one
         }
         finally { File.Delete(fw); }
     }
@@ -223,7 +223,7 @@ public class ParallelFlashTests
 
             // One board is mid-flash, inside the reboot-to-flash window the family gate covers.
             await firstInFlight.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            var gate = ServiceInternals.SerializationGateFor(svc, NoSerialFamily);
+            var gate = svc.SerializationGateFor(NoSerialFamily);
             Assert.NotNull(gate);
             Assert.Equal(0, gate!.CurrentCount);
 
@@ -263,7 +263,7 @@ public class ParallelFlashTests
 
             Assert.Equal(2, svc.State.AutoflashTally.Flashed);
             Assert.Equal(2, probe.Peak); // serial families are not gated: both flashed at once
-            Assert.Null(ServiceInternals.SerializationGateFor(svc, NoSerialFamily));
+            Assert.Null(svc.SerializationGateFor(NoSerialFamily));
         }
         finally { File.Delete(fw); }
     }
@@ -298,7 +298,7 @@ public class ParallelFlashTests
 
             Assert.Equal(2, svc.State.AutoflashTally.Flashed); // both boards flashed...
             Assert.Equal(2, probe.Peak);                       // ...and genuinely at the same time (not serialized)
-            Assert.Null(ServiceInternals.SerializationGateFor(svc, NoSerialFamily));
+            Assert.Null(svc.SerializationGateFor(NoSerialFamily));
         }
         finally { File.Delete(fw); }
     }

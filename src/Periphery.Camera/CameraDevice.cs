@@ -29,8 +29,13 @@ public sealed class CameraDevice : IAsyncDisposable
     internal readonly ICameraBackend _backend;
     private readonly ILogger _logger;
     private readonly TimeProvider _timeProvider;
-    private bool _hasActiveSession;
+    private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
+    private readonly object _disposeLock = new();
+    private Task? _disposeTask;
+    private int _hasActiveSession;
     private bool _disposed;
+
+    internal bool HasActiveSession => Volatile.Read(ref _hasActiveSession) != 0;
 
     internal CameraDevice(
         DeviceInfo deviceInfo, ICameraBackend backend, ILogger? logger = null, TimeProvider? timeProvider = null)
@@ -196,31 +201,56 @@ public sealed class CameraDevice : IAsyncDisposable
         ILogger<CameraSession>? logger = null,
         TimeProvider? timeProvider = null)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
         ArgumentNullException.ThrowIfNull(configuration);
 
-        if (_hasActiveSession)
+        if (Interlocked.CompareExchange(ref _hasActiveSession, 1, 0) != 0)
             throw new InvalidOperationException("A session is already active on this device. Dispose the existing session before opening a new one.");
 
-        // A previous session on this device may have abandoned its stop: its
-        // producer is still parked inside the backend's read, or Flush never
-        // returned. The backend is in an unknown state until that thread
-        // finishes, so a new session is refused rather than started on top of
-        // it (issue #123).
-        PendingTeardowns.AdmitOrThrow(DeviceInfo.Id, (ILogger?)logger ?? _logger);
+        bool lockHeld = false;
+        try
+        {
+            await _lifecycleLock.WaitAsync(ct).ConfigureAwait(false);
+            lockHeld = true;
 
-        await _backend.ConfigureAsync(configuration, ct).ConfigureAwait(false);
-        // Recheck after Configure, the one device access this path makes, so a
-        // teardown that abandoned during it does not leave a session running on
-        // a contended backend (issue #123 review).
-        PendingTeardowns.ThrowIfPending(DeviceInfo.Id);
-        _hasActiveSession = true;
-        var session = new CameraSession(this, ownsDevice: false, _backend, configuration, options ?? new(), logger, timeProvider);
-        session.LogSessionOpened();
-        return session;
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+
+            // A previous session on this device may have abandoned its stop: its
+            // producer is still parked inside the backend's read, or Flush never
+            // returned. The backend is in an unknown state until that thread
+            // finishes, so a new session is refused rather than started on top of
+            // it (issue #123).
+            PendingTeardowns.AdmitOrThrow(DeviceInfo.Id, (ILogger?)logger ?? _logger);
+
+            await _backend.ConfigureAsync(configuration, ct).ConfigureAwait(false);
+            // Recheck after Configure, the one device access this path makes, so a
+            // teardown that abandoned during it does not leave a session running on
+            // a contended backend (issue #123 review).
+            PendingTeardowns.ThrowIfPending(DeviceInfo.Id);
+
+            CameraSession session;
+            lock (_disposeLock)
+            {
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                session = new CameraSession(
+                    this, ownsDevice: false, _backend, configuration, options ?? new(), logger, timeProvider ?? _timeProvider);
+            }
+            session.LogSessionOpened();
+            return session;
+        }
+        catch
+        {
+            Interlocked.Exchange(ref _hasActiveSession, 0);
+            throw;
+        }
+        finally
+        {
+            if (lockHeld)
+                _lifecycleLock.Release();
+        }
     }
 
-    internal void OnSessionDisposed() => _hasActiveSession = false;
+    internal void OnSessionDisposed() => Interlocked.Exchange(ref _hasActiveSession, 0);
 
     // ── Factory ────────────────────────────────────────────────────────
 
@@ -308,11 +338,55 @@ public sealed class CameraDevice : IAsyncDisposable
 
     // ── Disposal ───────────────────────────────────────────────────────
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        if (_disposed) return;
-        _disposed = true;
-        await DisposeBackendBoundedAsync(_backend, DeviceInfo.Id, _logger, _timeProvider).ConfigureAwait(false);
+        TaskCompletionSource? owner = null;
+        Task task;
+        lock (_disposeLock)
+        {
+            if (_disposeTask is null)
+            {
+                Volatile.Write(ref _disposed, true);
+                owner = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _disposeTask = owner.Task;
+            }
+            task = _disposeTask;
+        }
+
+        if (owner is not null)
+            _ = RunDisposeCoreAsync(owner);
+
+        return new ValueTask(task);
+    }
+
+    private async Task RunDisposeCoreAsync(TaskCompletionSource completion)
+    {
+        try
+        {
+            await DisposeCoreAsync().ConfigureAwait(false);
+            completion.TrySetResult();
+        }
+        catch (OperationCanceledException ex)
+        {
+            completion.TrySetCanceled(ex.CancellationToken);
+        }
+        catch (Exception ex)
+        {
+            completion.TrySetException(ex);
+        }
+    }
+
+    private async Task DisposeCoreAsync()
+    {
+        await _lifecycleLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await DisposeBackendBoundedAsync(_backend, DeviceInfo.Id, _logger, _timeProvider).ConfigureAwait(false);
+        }
+        finally
+        {
+            _lifecycleLock.Release();
+        }
     }
 
     /// <summary>

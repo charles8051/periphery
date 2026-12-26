@@ -87,9 +87,7 @@ public partial class MainViewModel : ObservableObject
             StatusLine = state.Targets.Length == 0
                 ? "No flashable targets - connect a device in bootloader mode (e.g. STM32 DFU 0483:DF11)."
                 : $"{state.Targets.Length} flashable target(s).";
-            FirmwareSummary = state.Firmware is { } fw
-                ? $"Firmware: {fw.DisplayName} ({fw.Size} bytes)"
-                : state.FirmwareError is { } err ? err : "No firmware loaded.";
+            FirmwareSummary = FormatFirmwareSummary(state);
 
             // Only targets with a port can be bound as a fixture.
             var ports = state.Targets
@@ -118,6 +116,16 @@ public partial class MainViewModel : ObservableObject
             DisarmCommand.NotifyCanExecuteChanged();
         });
     }
+
+    /// <summary>Formats the firmware status line, keeping errors visible even when an image remains loaded.</summary>
+    internal static string FormatFirmwareSummary(AppState state) =>
+        (state.Firmware, state.FirmwareError) switch
+        {
+            ({ } fw, { } err) => $"Firmware: {fw.DisplayName} ({fw.Size} bytes) - {err}",
+            ({ } fw, null)    => $"Firmware: {fw.DisplayName} ({fw.Size} bytes)",
+            (null, { } err)   => err,
+            (null, null)      => "No firmware loaded.",
+        };
 
     /// <summary>Loads a firmware image chosen by the view's file dialog (a raw .bin at the STM32 base; .hex and .elf carry their own addresses).</summary>
     public Task SetFirmwareAsync(string path) => _service.DispatchAsync(new AppIntent.LoadFirmware(path, 0x08000000));

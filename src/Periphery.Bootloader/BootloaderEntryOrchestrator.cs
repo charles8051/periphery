@@ -116,8 +116,7 @@ public static partial class BootloaderEntryOrchestrator
         //    ending the run. With Recovery null the loop runs exactly once and every failure path
         //    below behaves precisely as it did before recovery existed.
         var recovery = options.Recovery;
-        DeviceInfo? bootloaderDevice = null;
-        Exception? lastFault = null;
+        DeviceInfo? bootloaderDevice;
         int attempt = 0;
         int resetCount = 0;
 
@@ -125,6 +124,10 @@ public static partial class BootloaderEntryOrchestrator
         {
             ct.ThrowIfCancellationRequested();
             attempt++;
+            bootloaderDevice = null;
+            // Attempt-scoped: a previous attempt's EnterAsync fault must never mask a timeout
+            // in this attempt's WaitForDeviceAsync.
+            Exception? lastFault = null;
 
             phase?.Report(BootloaderEntryPhase.Entering);
             try
@@ -233,7 +236,6 @@ public static partial class BootloaderEntryOrchestrator
                     // sibling board re-enumerating inside our window is ordinary, and adopting it
                     // would point the retry — and therefore the flash — at the wrong hardware.
                     // Without an invariant identity we do not wait and do not adopt.
-                    ResetOutcome outcome = ResetOutcome.Failed;
                     var identity = IdentityFilterFor(applicationDevice);
 
                     // IDENTITY LIVES IN THE FILTER. Reset first, let the board go, then look for a
@@ -253,7 +255,11 @@ public static partial class BootloaderEntryOrchestrator
                     //     fired for an identity filter and the board's return was debounced away.
                     //     That one cost a 117 s hardware failure where the shipped path took 39 s.
                     // The settle-then-look shape depends on neither.
-                    outcome = await recovery.Reset
+                    // ResetOutcome.Issued is NOT a confirmation for every rung — the EP0 rescue in
+                    // particular cannot be confirmed from the transfer (ADR-0075), so we never treat
+                    // it as proof and never treat its absence as fatal. A rung the platform could not
+                    // run at all is simply a wasted attempt; the policy escalates on the next pass.
+                    await recovery.Reset
                         .ResetAsync(applicationDevice, exec.Strategy, ct).ConfigureAwait(false);
                     await Task.Delay(SettleAfterReset, options.TimeProvider, ct).ConfigureAwait(false);
 
@@ -284,13 +290,6 @@ public static partial class BootloaderEntryOrchestrator
                             applicationDevice = returned;
                     }
 
-                    // ResetOutcome.Issued is NOT a confirmation for every rung — the EP0 rescue in
-                    // particular cannot be confirmed from the transfer (ADR-0075), so we never treat
-                    // it as proof and never treat its absence as fatal. A rung the platform could not
-                    // run at all is simply a wasted attempt; the policy escalates on the next pass.
-                    lastFault = new BootloaderEntryException(
-                        $"{exec.Strategy.Kind} reset reported {outcome}, but '{entry.Name}' still did "
-                        + "not enter its bootloader.", lastFault);
                     continue;
                 }
 
@@ -368,29 +367,56 @@ public static partial class BootloaderEntryOrchestrator
         await using var source = createWaitSource(filter);
         source.Appeared += OnAppeared;
         source.Disappeared += OnDisappeared;
-
-        // StartAsync fires Appeared for every already-present candidate (the snapshot) before it
-        // returns, so by the time we arm, the pre-existing baseline is complete.
-        await source.StartAsync(ct).ConfigureAwait(false);
-        Advance(s => s.Arm());
-
-        // Trigger the re-enumeration only after arming, so the device we just rebooted counts as a
-        // fresh appearance rather than being folded into the debounce baseline.
-        if (afterArm is not null)
-            await afterArm(ct).ConfigureAwait(false);
-
-        // Armed on the options' clock rather than with CancelAfter, which always uses the system
-        // timer whatever provider the run was given.
-        using var deadline = new CancellationTokenSource(timeout, timeProvider);
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct, deadline.Token);
         try
         {
-            return await done.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
+            // StartAsync fires Appeared for every already-present candidate (the snapshot) before it
+            // returns, so by the time we arm, the pre-existing baseline is complete.
+            await source.StartAsync(ct).ConfigureAwait(false);
+            Advance(s => s.Arm());
+
+            // Intentionally runs BEFORE the deadline CTS is created: BootloaderEntryOptions.BootloaderTimeout
+            // measures how long to wait for re-enumeration *after* EnterAsync returns, so EnterAsync owns
+            // its own IO timeout and observes only caller cancellation (ct). Linking it to the wait deadline
+            // would turn a slow/hanging EnterAsync into a WaitForDeviceAsync cancellation outside the catch
+            // below, and would arm BootloaderTimeout timers even when EnterAsync fails immediately.
+            //
+            // Trigger the re-enumeration only after arming, so the device we just rebooted counts as a
+            // fresh appearance rather than being folded into the debounce baseline.
+            if (afterArm is not null)
+                await afterArm(ct).ConfigureAwait(false);
+
+            // Armed on the options' clock rather than with CancelAfter, which always uses the system
+            // timer whatever provider the run was given.
+            //
+            // Drive cancellation and timeout directly through done under gate rather than wrapping
+            // done.Task in WaitAsync(linkedCts.Token), so state and done transition atomically:
+            // a correlation that wins gate is never faulted by a concurrent deadline, and a timeout
+            // that wins gate never lets a late appearance claim victory.
+            using var deadline = new CancellationTokenSource(timeout, timeProvider);
+            using var ctRegistration = ct.Register(() => done.TrySetCanceled(ct));
+            using var deadlineRegistration = deadline.Token.Register(() =>
+            {
+                lock (gate)
+                {
+                    if (state.IsComplete) return;
+                    state = state.OnTimeout();
+                    done.TrySetCanceled(deadline.Token);
+                }
+            });
+            try
+            {
+                return await done.Task.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (deadline.IsCancellationRequested && !ct.IsCancellationRequested)
+            {
+                lock (gate)
+                    return state.Status == DeviceWaitStatus.Correlated ? state.Correlated : null;
+            }
         }
-        catch (OperationCanceledException) when (deadline.IsCancellationRequested && !ct.IsCancellationRequested)
+        finally
         {
-            Advance(s => s.OnTimeout());
-            return null;
+            source.Appeared -= OnAppeared;
+            source.Disappeared -= OnDisappeared;
         }
     }
 
@@ -416,15 +442,6 @@ public static partial class BootloaderEntryOrchestrator
     /// </remarks>
     private static readonly TimeSpan SettleAfterReset = TimeSpan.FromMilliseconds(750);
 
-    /// <summary>
-    /// A filter matching the application device itself, for the post-reset return wait. Built from
-    /// its USB id rather than taken from <see cref="BootloaderEntryOptions.ApplicationFilter"/> so
-    /// recovery works whether or not the caller configured that (it is optional and exists for a
-    /// different purpose — the post-flash liveness check). Correlation still pins it to the original
-    /// LocationPath where the platform reports one, so a sibling board on the same bus is never
-    /// mistaken for ours. Returns <see langword="null"/> when the device exposes no USB id, in which
-    /// case recovery cannot wait for a return and settles instead.
-    /// </summary>
     /// <summary>
     /// A filter that admits <b>only</b> <paramref name="device"/> itself, for re-acquiring it after a
     /// re-enumerating reset. <see langword="null"/> when it carries no such identity, in which case
@@ -479,7 +496,7 @@ public static partial class BootloaderEntryOrchestrator
     /// evidence for what treating a same-VID/PID appearance as identity costs.
     /// </para>
     /// </remarks>
-    private static DeviceFilter? IdentityFilterFor(DeviceInfo device)
+    internal static DeviceFilter? IdentityFilterFor(DeviceInfo device)
     {
         if (device.VendorId is not { } vid)
             return null;
