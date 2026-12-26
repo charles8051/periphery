@@ -110,11 +110,17 @@ public sealed class DeviceWatcher : IAsyncDisposable
     // naming DeviceWatcher instead of SemaphoreSlim.
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
 
-    // Guards mutations of the immutable _ledger snapshot. Held only for pure
-    // value transitions — never across I/O, filter predicates, event raises, or
-    // tracker fan-outs. Pure reads use Volatile.Read(ref _ledger) lock-free.
+    // Guards mutations of the immutable _ledger snapshot and the FIFO effect
+    // drain queue (_effectQueue / _drainingEffects). Held only for pure value
+    // transitions and queue operations — never across I/O, filter predicates,
+    // event raises, or tracker fan-outs. Pure reads use Volatile.Read(ref _ledger)
+    // lock-free.
     private readonly object _ledgerLock = new();
     private WatcherLedger _ledger = WatcherLedger.Initial;
+    private readonly Queue<QueuedEffect> _effectQueue = new();
+    private bool _drainingEffects;
+
+    private readonly record struct QueuedEffect(WatcherEffect Effect, bool? WatcherMatchOverride = null);
 
     private IDeviceMonitorProvider? _provider;
     private int _appearedEventCount;
@@ -153,6 +159,78 @@ public sealed class DeviceWatcher : IAsyncDisposable
             var step = WatcherLedger.Step(_ledger, observation);
             Volatile.Write(ref _ledger, step.Ledger);
             return step.Effects;
+        }
+    }
+
+    private ImmutableArray<WatcherEffect> StepAndDrain(
+        WatcherObservation observation,
+        bool? watcherMatchOverride = null)
+    {
+        ImmutableArray<WatcherEffect> effects;
+        lock (_ledgerLock)
+        {
+            var step = WatcherLedger.Step(_ledger, observation);
+            Volatile.Write(ref _ledger, step.Ledger);
+            effects = step.Effects;
+
+            if (effects.IsEmpty)
+                return effects;
+
+            foreach (var effect in effects)
+                _effectQueue.Enqueue(new QueuedEffect(effect, watcherMatchOverride));
+
+            if (_drainingEffects)
+                return effects;
+
+            _drainingEffects = true;
+        }
+
+        DrainEffects();
+        return effects;
+    }
+
+    private void DrainEffects()
+    {
+        bool finishedCleanly = false;
+        try
+        {
+            while (true)
+            {
+                QueuedEffect next;
+                lock (_ledgerLock)
+                {
+                    if (_effectQueue.Count == 0)
+                    {
+                        _drainingEffects = false;
+                        finishedCleanly = true;
+                        return;
+                    }
+
+                    next = _effectQueue.Dequeue();
+                }
+
+                try
+                {
+                    ExecuteEffect(next.Effect, next.WatcherMatchOverride);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(
+                        ex,
+                        "Unhandled exception while executing watcher effect {EffectType}",
+                        next.Effect.GetType().Name);
+                }
+            }
+        }
+        finally
+        {
+            if (!finishedCleanly)
+            {
+                lock (_ledgerLock)
+                {
+                    _drainingEffects = false;
+                }
+            }
         }
     }
 
@@ -1152,16 +1230,13 @@ public sealed class DeviceWatcher : IAsyncDisposable
             // transition after consumer code returned (#201, ADR-0087 D1/D2). Active
             // devices enter KnownConnectedIds unconditionally regardless of the watcher
             // filter so tracker-matched devices still cascade Deactivated on Disappeared (#368).
-            var afterEffects = StepLedger(new SnapshotDeviceAfterAppeared(device));
+            var afterEffects = StepAndDrain(new SnapshotDeviceAfterAppeared(device), watcherMatchOverride: announced);
             if (afterEffects.IsEmpty)
             {
                 _logger.LogDebug(
                     "Snapshot fan-out skipped, the live stream reported it during the raise: {DeviceId} ({DeviceName})",
                     device.Id, device.Name ?? "(unnamed)");
-                continue;
             }
-
-            ExecuteEffects(afterEffects, watcherMatchOverride: announced);
         }
 
         _logger.LogInformation("Device snapshot completed. Devices found: {Count}", snapshotCount);
@@ -1290,23 +1365,19 @@ public sealed class DeviceWatcher : IAsyncDisposable
 
     private void OnProviderAppeared(object? sender, DeviceChangeEventArgs e)
     {
-        var seen = StepLedger(new LiveAppeared(e.Device));
+        var seen = StepAndDrain(new LiveAppeared(e.Device));
         if (seen.IsEmpty) return;
 
         var device = ((RaiseAppeared)seen[0]).Device;
-        ExecuteEffects(seen);
 
         // Re-check presence and activity after the public raise ran consumer code (#201).
-        var afterEffects = StepLedger(new LiveAppearedAfterRaise(device));
+        var afterEffects = StepAndDrain(new LiveAppearedAfterRaise(device));
         if (afterEffects.IsEmpty)
         {
             _logger.LogDebug(
                 "Fan-out skipped, the device left during its own Appeared raise: {DeviceId} ({DeviceName})",
                 device.Id, device.Name ?? "(unnamed)");
-            return;
         }
-
-        ExecuteEffects(afterEffects);
     }
 
     private void OnProviderActivated(object? sender, DeviceChangeEventArgs e)
@@ -1319,127 +1390,124 @@ public sealed class DeviceWatcher : IAsyncDisposable
             return;
         }
 
-        ExecuteEffects(StepLedger(new LiveActivated(e.Device)));
+        StepAndDrain(new LiveActivated(e.Device));
     }
 
     private void OnProviderDeactivated(object? sender, DeviceChangeEventArgs e) =>
-        ExecuteEffects(StepLedger(new LiveDeactivated(e.Device)));
+        StepAndDrain(new LiveDeactivated(e.Device));
 
     private void OnProviderDisappeared(object? sender, DeviceChangeEventArgs e) =>
-        ExecuteEffects(StepLedger(new LiveDisappeared(e.Device)));
+        StepAndDrain(new LiveDisappeared(e.Device));
 
     private void OnProviderPropertyChanged(object? sender, DeviceModificationEventArgs e) =>
-        ExecuteEffects(StepLedger(new LivePropertyChanged(e.Previous, e.Current)));
+        StepAndDrain(new LivePropertyChanged(e.Previous, e.Current));
 
     // ── Internal — effect execution ────────────────────────────────────
 
-    private void ExecuteEffects(ImmutableArray<WatcherEffect> effects, bool? watcherMatchOverride = null)
+    private void ExecuteEffect(WatcherEffect effect, bool? watcherMatchOverride = null)
     {
-        foreach (var effect in effects)
+        switch (effect)
         {
-            switch (effect)
-            {
-                case RaiseAppeared e:
-                    if (watcherMatchOverride ?? MatchesIsolated(e.Device, nameof(Appeared)))
+            case RaiseAppeared e:
+                if (watcherMatchOverride ?? MatchesIsolated(e.Device, nameof(Appeared)))
+                {
+                    Interlocked.Increment(ref _appearedEventCount);
+                    _logger.LogDebug("Device appeared (event #{Count}): {DeviceId} ({DeviceName})",
+                        _appearedEventCount, e.Device.Id, e.Device.Name ?? "(unnamed)");
+                    RaiseIsolated(Appeared, new DeviceChangeEventArgs(e.Device), nameof(Appeared), e.Device.Id);
+                }
+                else
+                {
+                    _logger.LogTrace("Device appeared but filtered out: {DeviceId} ({DeviceName})",
+                        e.Device.Id, e.Device.Name ?? "(unnamed)");
+                }
+                break;
+
+            case RaiseActivated e:
+                if (watcherMatchOverride ?? MatchesIsolated(e.Device, nameof(Activated)))
+                {
+                    Interlocked.Increment(ref _activatedEventCount);
+                    _logger.LogDebug("Device activated (event #{Count}): {DeviceId} ({DeviceName})",
+                        _activatedEventCount, e.Device.Id, e.Device.Name ?? "(unnamed)");
+                    RaiseIsolated(Activated, new DeviceChangeEventArgs(e.Device), nameof(Activated), e.Device.Id);
+                }
+                else
+                {
+                    _logger.LogTrace("Device activated but filtered out: {DeviceId} ({DeviceName})",
+                        e.Device.Id, e.Device.Name ?? "(unnamed)");
+                }
+                break;
+
+            case RaiseDeactivated e:
+                if (MatchesIsolated(e.Device, nameof(Deactivated)))
+                {
+                    Interlocked.Increment(ref _deactivatedEventCount);
+                    if (e.IsCascade)
                     {
-                        Interlocked.Increment(ref _appearedEventCount);
-                        _logger.LogDebug("Device appeared (event #{Count}): {DeviceId} ({DeviceName})",
-                            _appearedEventCount, e.Device.Id, e.Device.Name ?? "(unnamed)");
-                        RaiseIsolated(Appeared, new DeviceChangeEventArgs(e.Device), nameof(Appeared), e.Device.Id);
+                        _logger.LogDebug("Device deactivated (cascade from disappeared): {DeviceId} ({DeviceName})",
+                            e.Device.Id, e.Device.Name ?? "(unnamed)");
                     }
                     else
                     {
-                        _logger.LogTrace("Device appeared but filtered out: {DeviceId} ({DeviceName})",
-                            e.Device.Id, e.Device.Name ?? "(unnamed)");
+                        _logger.LogDebug("Device deactivated (event #{Count}): {DeviceId} ({DeviceName})",
+                            _deactivatedEventCount, e.Device.Id, e.Device.Name ?? "(unnamed)");
                     }
-                    break;
+                    RaiseIsolated(Deactivated, new DeviceChangeEventArgs(e.Device), nameof(Deactivated), e.Device.Id);
+                }
+                else if (!e.IsCascade)
+                {
+                    _logger.LogTrace("Device deactivated but filtered out: {DeviceId} ({DeviceName})",
+                        e.Device.Id, e.Device.Name ?? "(unnamed)");
+                }
+                break;
 
-                case RaiseActivated e:
-                    if (watcherMatchOverride ?? MatchesIsolated(e.Device, nameof(Activated)))
-                    {
-                        Interlocked.Increment(ref _activatedEventCount);
-                        _logger.LogDebug("Device activated (event #{Count}): {DeviceId} ({DeviceName})",
-                            _activatedEventCount, e.Device.Id, e.Device.Name ?? "(unnamed)");
-                        RaiseIsolated(Activated, new DeviceChangeEventArgs(e.Device), nameof(Activated), e.Device.Id);
-                    }
-                    else
-                    {
-                        _logger.LogTrace("Device activated but filtered out: {DeviceId} ({DeviceName})",
-                            e.Device.Id, e.Device.Name ?? "(unnamed)");
-                    }
-                    break;
+            case RaiseDisappeared e:
+                if (MatchesIsolated(e.Device, nameof(Disappeared)))
+                {
+                    Interlocked.Increment(ref _disappearedEventCount);
+                    _logger.LogDebug("Device disappeared (event #{Count}): {DeviceId} ({DeviceName})",
+                        _disappearedEventCount, e.Device.Id, e.Device.Name ?? "(unnamed)");
+                    RaiseIsolated(Disappeared, new DeviceChangeEventArgs(e.Device), nameof(Disappeared), e.Device.Id);
+                }
+                else
+                {
+                    _logger.LogTrace("Device disappeared but filtered out: {DeviceId} ({DeviceName})",
+                        e.Device.Id, e.Device.Name ?? "(unnamed)");
+                }
+                break;
 
-                case RaiseDeactivated e:
-                    if (MatchesIsolated(e.Device, nameof(Deactivated)))
-                    {
-                        Interlocked.Increment(ref _deactivatedEventCount);
-                        if (e.IsCascade)
-                        {
-                            _logger.LogDebug("Device deactivated (cascade from disappeared): {DeviceId} ({DeviceName})",
-                                e.Device.Id, e.Device.Name ?? "(unnamed)");
-                        }
-                        else
-                        {
-                            _logger.LogDebug("Device deactivated (event #{Count}): {DeviceId} ({DeviceName})",
-                                _deactivatedEventCount, e.Device.Id, e.Device.Name ?? "(unnamed)");
-                        }
-                        RaiseIsolated(Deactivated, new DeviceChangeEventArgs(e.Device), nameof(Deactivated), e.Device.Id);
-                    }
-                    else if (!e.IsCascade)
-                    {
-                        _logger.LogTrace("Device deactivated but filtered out: {DeviceId} ({DeviceName})",
-                            e.Device.Id, e.Device.Name ?? "(unnamed)");
-                    }
-                    break;
+            case RaisePropertyChanged e:
+                if (MatchesIsolated(e.Current, nameof(PropertyChanged)))
+                {
+                    var args = new DevicePropertyChangedEventArgs(e.Previous, e.Current, e.ChangedProperties);
+                    RaiseIsolated(PropertyChanged, args, nameof(PropertyChanged), e.Current.Id);
+                }
+                break;
 
-                case RaiseDisappeared e:
-                    if (MatchesIsolated(e.Device, nameof(Disappeared)))
-                    {
-                        Interlocked.Increment(ref _disappearedEventCount);
-                        _logger.LogDebug("Device disappeared (event #{Count}): {DeviceId} ({DeviceName})",
-                            _disappearedEventCount, e.Device.Id, e.Device.Name ?? "(unnamed)");
-                        RaiseIsolated(Disappeared, new DeviceChangeEventArgs(e.Device), nameof(Disappeared), e.Device.Id);
-                    }
-                    else
-                    {
-                        _logger.LogTrace("Device disappeared but filtered out: {DeviceId} ({DeviceName})",
-                            e.Device.Id, e.Device.Name ?? "(unnamed)");
-                    }
-                    break;
+            case FanOutAppeared e:
+                NotifyTrackersAppeared(e.Device);
+                FanOutGroupAppeared(e.Device);
+                break;
 
-                case RaisePropertyChanged e:
-                    if (MatchesIsolated(e.Current, nameof(PropertyChanged)))
-                    {
-                        var args = new DevicePropertyChangedEventArgs(e.Previous, e.Current, e.ChangedProperties);
-                        RaiseIsolated(PropertyChanged, args, nameof(PropertyChanged), e.Current.Id);
-                    }
-                    break;
+            case FanOutActivated e:
+                NotifyTrackersActivated(e.Device);
+                FanOutGroupActivated(e.Device);
+                break;
 
-                case FanOutAppeared e:
-                    NotifyTrackersAppeared(e.Device);
-                    FanOutGroupAppeared(e.Device);
-                    break;
+            case FanOutDeactivated e:
+                NotifyTrackersDeactivated(e.Device);
+                FanOutGroupDeactivated(e.Device);
+                break;
 
-                case FanOutActivated e:
-                    NotifyTrackersActivated(e.Device);
-                    FanOutGroupActivated(e.Device);
-                    break;
+            case FanOutDisappeared e:
+                NotifyTrackersDisappeared(e.Device);
+                FanOutGroupDisappeared(e.Device);
+                break;
 
-                case FanOutDeactivated e:
-                    NotifyTrackersDeactivated(e.Device);
-                    FanOutGroupDeactivated(e.Device);
-                    break;
-
-                case FanOutDisappeared e:
-                    NotifyTrackersDisappeared(e.Device);
-                    FanOutGroupDisappeared(e.Device);
-                    break;
-
-                case FanOutPropertyChanged e:
-                    NotifyTrackersPropertyChanged(e.Previous, e.Current, e.ChangedProperties);
-                    FanOutGroupPropertyChanged(e.Previous, e.Current, e.ChangedProperties);
-                    break;
-            }
+            case FanOutPropertyChanged e:
+                NotifyTrackersPropertyChanged(e.Previous, e.Current, e.ChangedProperties);
+                FanOutGroupPropertyChanged(e.Previous, e.Current, e.ChangedProperties);
+                break;
         }
     }
 

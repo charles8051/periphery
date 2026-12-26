@@ -96,6 +96,176 @@ public class DeviceWatcherThreadSafetyTests
         Assert.Equal(1, monitor.DisposeCount);
     }
 
+    // ── Ordered effect drain across concurrent callbacks ────────────────
+
+    private static DeviceInfo MakeDevice(string id = "USB\\1", bool isActive = true) => new()
+    {
+        Id = id,
+        Name = "Test Device",
+        Category = DeviceCategory.Usb,
+        IsActive = isActive,
+        Status = DeviceStatus.OK,
+    };
+
+    [Fact]
+    public async Task ConcurrentDisappearDuringActivated_PreservesCommitOrder_AndDoesNotResurrectTracker()
+    {
+        var monitor = new FakeDeviceMonitorProvider();
+        await using var watcher = new DeviceWatcher(FakeDeviceProvider.Empty(), monitor);
+        var tracker = watcher.AddTracker(f => f.OfCategory(DeviceCategory.Usb), "USB");
+        var device = MakeDevice();
+
+        var enteredActivated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseActivated = new ManualResetEventSlim();
+        var orderLock = new object();
+        var order = new List<string>();
+
+        void Record(string step)
+        {
+            lock (orderLock) order.Add(step);
+        }
+
+        watcher.Activated += (_, _) =>
+        {
+            Record("activated:enter");
+            enteredActivated.SetResult();
+            Assert.True(releaseActivated.Wait(TimeSpan.FromSeconds(10)));
+            Record("activated:exit");
+        };
+        watcher.Deactivated += (_, _) => Record("deactivated");
+        watcher.Disappeared += (_, _) => Record("disappeared");
+
+        await watcher.StartAsync();
+
+        var connectTask = Task.Run(() => monitor.SimulateConnect(device));
+        await enteredActivated.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Second thread commits LiveDisappeared while Activated is paused.
+        // Because the effect drain is serialized FIFO, SimulateDisconnect enqueues
+        // its effects behind Activated and returns without delivering them out of order.
+        await Task.Run(() => monitor.SimulateDisconnect(device)).WaitAsync(TimeSpan.FromSeconds(10));
+
+        // Happens-before: SimulateDisconnect already returned, yet the active drainer
+        // has not exited Activated, so neither Deactivated nor Disappeared may have run.
+        lock (orderLock)
+        {
+            Assert.Equal(["activated:enter"], order);
+        }
+
+        releaseActivated.Set();
+        await connectTask.WaitAsync(TimeSpan.FromSeconds(10));
+
+        lock (orderLock)
+        {
+            Assert.Equal(["activated:enter", "activated:exit", "deactivated", "disappeared"], order);
+        }
+
+        Assert.Equal(DeviceActivityStatus.Absent, tracker.ActivityStatus);
+        Assert.False(tracker.IsPresent);
+        Assert.False(tracker.IsActive);
+    }
+
+    [Fact]
+    public async Task ConcurrentDeactivateDuringActivated_PreservesCommitOrder_AndLeavesTrackerInactive()
+    {
+        var monitor = new FakeDeviceMonitorProvider();
+        await using var watcher = new DeviceWatcher(FakeDeviceProvider.Empty(), monitor);
+        var tracker = watcher.AddTracker(f => f.OfCategory(DeviceCategory.Usb), "USB");
+        var device = MakeDevice(isActive: true);
+
+        var enteredActivated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseActivated = new ManualResetEventSlim();
+        var orderLock = new object();
+        var order = new List<string>();
+
+        void Record(string step)
+        {
+            lock (orderLock) order.Add(step);
+        }
+
+        watcher.Activated += (_, _) =>
+        {
+            Record("activated:enter");
+            enteredActivated.SetResult();
+            Assert.True(releaseActivated.Wait(TimeSpan.FromSeconds(10)));
+            Record("activated:exit");
+        };
+        watcher.Deactivated += (_, _) => Record("deactivated");
+
+        await watcher.StartAsync();
+
+        var connectTask = Task.Run(() => monitor.SimulateConnect(device));
+        await enteredActivated.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        await Task.Run(() => monitor.SimulateStatusChange(device with { IsActive = false }))
+            .WaitAsync(TimeSpan.FromSeconds(10));
+
+        lock (orderLock)
+        {
+            Assert.Equal(["activated:enter"], order);
+        }
+
+        releaseActivated.Set();
+        await connectTask.WaitAsync(TimeSpan.FromSeconds(10));
+
+        lock (orderLock)
+        {
+            Assert.Equal(["activated:enter", "activated:exit", "deactivated"], order);
+        }
+
+        Assert.Equal(DeviceActivityStatus.Present, tracker.ActivityStatus);
+        Assert.True(tracker.IsPresent);
+        Assert.False(tracker.IsActive);
+    }
+
+    [Fact]
+    public async Task ThrowingActivatedHandler_DoesNotStrandQueuedEffectsOrDrainFlag()
+    {
+        var monitor = new FakeDeviceMonitorProvider();
+        await using var watcher = new DeviceWatcher(FakeDeviceProvider.Empty(), monitor);
+        var tracker = watcher.AddTracker(f => f.OfCategory(DeviceCategory.Usb), "USB");
+        var device = MakeDevice(id: "USB\\1", isActive: true);
+
+        var enteredActivated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseActivated = new ManualResetEventSlim();
+        var disappearedDelivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool shouldThrow = true;
+
+        watcher.Activated += (_, _) =>
+        {
+            if (shouldThrow)
+            {
+                enteredActivated.SetResult();
+                Assert.True(releaseActivated.Wait(TimeSpan.FromSeconds(10)));
+                throw new InvalidOperationException("consumer fault");
+            }
+        };
+        watcher.Disappeared += (_, e) =>
+        {
+            if (e.Device.Id == "USB\\1")
+                disappearedDelivered.SetResult();
+        };
+
+        await watcher.StartAsync();
+
+        var connectTask = Task.Run(() => monitor.SimulateConnect(device));
+        await enteredActivated.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await Task.Run(() => monitor.SimulateDisconnect(device)).WaitAsync(TimeSpan.FromSeconds(10));
+
+        releaseActivated.Set();
+        await connectTask.WaitAsync(TimeSpan.FromSeconds(10));
+        await disappearedDelivered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(DeviceActivityStatus.Absent, tracker.ActivityStatus);
+
+        // Drain flag must not have leaked true: subsequent events still deliver.
+        shouldThrow = false;
+        var second = MakeDevice(id: "USB\\2", isActive: true);
+        monitor.SimulateConnect(second);
+        Assert.Equal(DeviceActivityStatus.Active, tracker.ActivityStatus);
+        Assert.Equal("USB\\2", tracker.Device?.Id);
+    }
+
     [Fact]
     public async Task StressTest_ManyWatchers_ConcurrentOperations()
     {
