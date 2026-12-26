@@ -3,11 +3,13 @@
 
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.IO;
 using System.Net.NetworkInformation;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
+using Periphery.Core;
 
 namespace Periphery;
 
@@ -99,11 +101,38 @@ public sealed class DeviceWatcher : IAsyncDisposable
 
     private readonly List<DeviceTracker> _trackers = [];
     private readonly List<MultiDeviceTracker> _multiTrackers = [];
+
+    // Serializes async StartAsync and DisposeAsync provider I/O. Deliberately NOT
+    // disposed in DisposeAsync (#262, matching DeviceProxyBase._openLock / #259):
+    // AvailableWaitHandle is never accessed so no OS wait handle is allocated, and
+    // callers queued behind DisposeAsync need to acquire and release the semaphore
+    // cleanly so they observe WatcherPhase.Disposed and throw ObjectDisposedException
+    // naming DeviceWatcher instead of SemaphoreSlim.
     private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
 
+    // Guards mutations of the immutable _ledger snapshot and the FIFO effect
+    // drain queue (_effectQueue / _drainingEffects). Held only for pure value
+    // transitions and queue operations — never across I/O, filter predicates,
+    // event raises, or tracker fan-outs. Pure reads use Volatile.Read(ref _ledger)
+    // lock-free.
+    private readonly object _ledgerLock = new();
+    private WatcherLedger _ledger = WatcherLedger.Initial;
+    private readonly Queue<QueuedItem> _effectQueue = new();
+    private bool _drainingEffects;
+
+    private readonly record struct QueuedItem(
+        WatcherEffect? Effect,
+        bool? WatcherMatchOverride,
+        DeviceInfo? AfterAppearedDevice)
+    {
+        public static QueuedItem ForEffect(WatcherEffect effect, bool? watcherMatchOverride = null)
+            => new(effect, watcherMatchOverride, null);
+
+        public static QueuedItem AfterAppeared(DeviceInfo device)
+            => new(null, null, device);
+    }
+
     private IDeviceMonitorProvider? _provider;
-    private bool _started;
-    private bool _disposed;
     private int _appearedEventCount;
     private int _activatedEventCount;
     private int _deactivatedEventCount;
@@ -121,70 +150,124 @@ public sealed class DeviceWatcher : IAsyncDisposable
     // one and is otherwise unreachable without real OS providers.
     private readonly Func<IDeviceMonitorProvider>? _monitorFactory;
 
-    // Tracks device IDs for which we've fired Activated, so we can
-    // cascade a Deactivated event when a device disappears.
-    // DeviceId carries case-insensitive equality, so the set is keyed
-    // case-insensitively without an explicit comparer.
-    private readonly HashSet<DeviceId> _knownConnectedIds = new();
+    private WatcherLedger ReadLedger() => Volatile.Read(ref _ledger);
 
-    // Caches the most recent DeviceInfo snapshot per device ID. Seeded during
-    // StartAsync, maintained by every lifecycle edge (ADR-0087 D3), and updated on
-    // each PropertyChanged event from the provider. Used as the "previous" snapshot
-    // for diff computation, and replayed into a tracker on Reconfigure.
-    private readonly Dictionary<DeviceId, DeviceInfo> _deviceCache = new();
-
-    // Ids the live provider stream handled while the startup walk was in flight
-    // (ADR-0087 D2). The monitor provider goes live before SnapshotCurrentDevicesAsync
-    // begins, so for any id in here the live stream verdict is strictly fresher than
-    // the payload the walk is holding - the walk enumerated it at an earlier instant
-    // and has been carrying it ever since.
-    //
-    // Republishing that payload as an edge is what produces #177 demotion (a stale
-    // inactive payload for a device the live stream already started) and its mirror (a
-    // stale active payload for a device the live stream already removed, which latches
-    // permanently because Disappeared has been consumed). It is also the duplicate
-    // startup Appeared: the walk already guards Activated against _knownConnectedIds
-    // and has never guarded Appeared.
-    //
-    // Recorded from the PRESENCE edges only - Appeared and Disappeared. An activity edge
-    // says nothing about whether the devnode is in the tree, so it must not suppress the
-    // walk's announcement: a device already present at start that merely restarts its
-    // driver mid-walk would otherwise have its only Appeared skipped, leaving every tracker
-    // that needs presence stuck Absent for a device that never went anywhere.
-    //
-    // Suppressing activity edges is also unnecessary, because D1 already covers them: the
-    // walk's stale payload is reconciled against _knownConnectedIds before any consumer
-    // sees it, so a late inactive payload cannot demote a device the live stream activated.
-    // Presence supersession and activity reconciliation are complementary, not overlapping.
-    //
-    // Scoped to the start window and cleared on both edges of it, so this is bounded by
-    // the devices that happen to change during one enumeration rather than by the tree.
-    // _snapshotInFlight is guarded by the set own lock: the flag and the membership
-    // it authorises have to move together.
-    private readonly HashSet<DeviceId> _liveStreamHandledIds = new();
-    private bool _snapshotInFlight;
-
-    private void NoteLiveStreamHandled(DeviceId id)
+    private TResult Transition<TResult>(Func<WatcherLedger, (WatcherLedger Ledger, TResult Result)> step)
     {
-        lock (_liveStreamHandledIds)
-            if (_snapshotInFlight) _liveStreamHandledIds.Add(id);
-    }
-
-    private void OpenSnapshotWindow()
-    {
-        lock (_liveStreamHandledIds)
+        lock (_ledgerLock)
         {
-            _liveStreamHandledIds.Clear();
-            _snapshotInFlight = true;
+            var (next, result) = step(_ledger);
+            Volatile.Write(ref _ledger, next);
+            return result;
         }
     }
 
-    private void CloseSnapshotWindow()
+    private ImmutableArray<WatcherEffect> StepLedger(WatcherObservation observation)
     {
-        lock (_liveStreamHandledIds)
+        lock (_ledgerLock)
         {
-            _snapshotInFlight = false;
-            _liveStreamHandledIds.Clear();
+            var step = WatcherLedger.Step(_ledger, observation);
+            Volatile.Write(ref _ledger, step.Ledger);
+            return step.Effects;
+        }
+    }
+
+    private ImmutableArray<WatcherEffect> StepAndDrain(
+        WatcherObservation observation,
+        bool? watcherMatchOverride = null)
+    {
+        ImmutableArray<WatcherEffect> effects;
+        lock (_ledgerLock)
+        {
+            var step = WatcherLedger.Step(_ledger, observation);
+            Volatile.Write(ref _ledger, step.Ledger);
+            effects = step.Effects;
+
+            if (effects.IsEmpty)
+                return effects;
+
+            foreach (var effect in effects)
+                _effectQueue.Enqueue(QueuedItem.ForEffect(effect, watcherMatchOverride));
+
+            if (_drainingEffects)
+                return effects;
+
+            _drainingEffects = true;
+        }
+
+        DrainEffects();
+        return effects;
+    }
+
+    private void DrainEffects()
+    {
+        bool finishedCleanly = false;
+        try
+        {
+            while (true)
+            {
+                QueuedItem next;
+                lock (_ledgerLock)
+                {
+                    if (_effectQueue.Count == 0)
+                    {
+                        _drainingEffects = false;
+                        finishedCleanly = true;
+                        return;
+                    }
+
+                    next = _effectQueue.Dequeue();
+                }
+
+                if (next.AfterAppearedDevice is { } appearedDevice)
+                {
+                    // Re-check presence and activity after the public Appeared raise
+                    // ran consumer code (#201). Executed directly inside the drain so
+                    // the check runs strictly after RaiseAppeared rather than when
+                    // OnProviderAppeared queued it behind another active drainer.
+                    var afterEffects = StepLedger(new LiveAppearedAfterRaise(appearedDevice));
+                    if (afterEffects.IsEmpty)
+                    {
+                        _logger.LogDebug(
+                            "Fan-out skipped, the device left during its own Appeared raise: {DeviceId} ({DeviceName})",
+                            appearedDevice.Id, appearedDevice.Name ?? "(unnamed)");
+                        continue;
+                    }
+
+                    foreach (var effect in afterEffects)
+                    {
+                        ExecuteEffectIsolated(effect, watcherMatchOverride: null);
+                    }
+                    continue;
+                }
+
+                ExecuteEffectIsolated(next.Effect!, next.WatcherMatchOverride);
+            }
+        }
+        finally
+        {
+            if (!finishedCleanly)
+            {
+                lock (_ledgerLock)
+                {
+                    _drainingEffects = false;
+                }
+            }
+        }
+    }
+
+    private void ExecuteEffectIsolated(WatcherEffect effect, bool? watcherMatchOverride)
+    {
+        try
+        {
+            ExecuteEffect(effect, watcherMatchOverride);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(
+                ex,
+                "Unhandled exception while executing watcher effect {EffectType}",
+                effect.GetType().Name);
         }
     }
 
@@ -658,30 +741,23 @@ public sealed class DeviceWatcher : IAsyncDisposable
     }
 
     /// <summary>
-    /// Replay every device currently in the watcher's
-    /// <see cref="_deviceCache"/> through <paramref name="tracker"/>'s
-    /// non-notifying replay hook. Called by
+    /// Replay every device currently in the ledger's replay cache through
+    /// <paramref name="tracker"/>'s non-notifying replay hook. Called by
     /// <see cref="DeviceTracker.Reconfigure"/> /
     /// <see cref="DeviceTracker.ReplaceProfiles"/> while the tracker
     /// holds its own <c>_lock</c> — see ADR-0046.
     /// </summary>
     /// <remarks>
-    /// Takes a snapshot of the cache under its lock + iterates outside
-    /// (no nested locks). The tracker's own lock guarantees no concurrent
-    /// device-event processing during the replay; events that arrive
-    /// during the snapshot or iteration apply on top of the new state
-    /// when the tracker releases its lock.
+    /// Reads an immutable cache snapshot lock-free (no nested locks). The
+    /// tracker's own lock guarantees no concurrent device-event processing
+    /// during the replay; events that arrive during the snapshot or iteration
+    /// apply on top of the new state when the tracker releases its lock.
     /// </remarks>
     internal void ReplayKnownDevicesTo(DeviceTracker tracker)
     {
         ArgumentNullException.ThrowIfNull(tracker);
-        DeviceInfo[] snapshot;
-        lock (_deviceCache)
-        {
-            snapshot = new DeviceInfo[_deviceCache.Count];
-            _deviceCache.Values.CopyTo(snapshot, 0);
-        }
-        foreach (var device in snapshot)
+        var snapshot = ReadLedger().DeviceCache;
+        foreach (var device in snapshot.Values)
         {
             // Replay raises StateChanged per device, so one throwing handler must
             // not abandon the rest of the replay and leave the tracker holding a
@@ -733,19 +809,14 @@ public sealed class DeviceWatcher : IAsyncDisposable
     {
         get
         {
-            DeviceInfo[] cached;
-            lock (_deviceCache)
-            {
-                cached = new DeviceInfo[_deviceCache.Count];
-                _deviceCache.Values.CopyTo(cached, 0);
-            }
+            var cached = ReadLedger().DeviceCache;
 
             // The cache is the replay source for trackers (ADR-0087 D3), so it holds every
             // device the provider reported, including ones this watcher's own filter
-            // rejects. The public view applies the filter here, outside the lock, because
+            // rejects. The public view applies the filter here, outside any lock, because
             // Where() predicates are caller code.
-            var known = new List<DeviceInfo>(cached.Length);
-            foreach (var device in cached)
+            var known = new List<DeviceInfo>(cached.Count);
+            foreach (var device in cached.Values)
                 if (_filter.Matches(device)) known.Add(device);
             return known;
         }
@@ -955,7 +1026,10 @@ public sealed class DeviceWatcher : IAsyncDisposable
         await _lifecycleLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (_started)
+            var startResult = Transition(static s => WatcherLedger.BeginStart(s));
+            if (startResult == WatcherStartResult.Disposed)
+                throw new ObjectDisposedException(nameof(DeviceWatcher));
+            if (startResult == WatcherStartResult.AlreadyStarted)
                 throw new InvalidOperationException("The watcher has already been started.");
 
             _logger.LogInformation("Starting device watcher");
@@ -974,76 +1048,88 @@ public sealed class DeviceWatcher : IAsyncDisposable
             // thread-pool threads; an awaiting caller still observes the same
             // post-condition (provider started + snapshot complete) on return.
             // The attempt owns everything it creates until it commits. Nothing is
-            // written to _provider or _started until both the registration and the
-            // snapshot have succeeded, so a failed attempt leaves no provider-side
-            // state behind and the same instance can be started again with its
-            // trackers and subscriptions intact.
-            await Task.Run(async () =>
+            // written to _provider or WatcherPhase.Running until both the registration
+            // and the snapshot have succeeded, so a failed attempt leaves no
+            // provider-side state behind and the same instance can be started again
+            // with its trackers and subscriptions intact.
+            bool committed = false;
+            try
             {
-                IDeviceMonitorProvider? provider = null;
-
-                // True only when THIS attempt created the provider. A caller-supplied
-                // one (from the injecting constructor, which is public) belongs to the
-                // caller — disposing it on rollback would leave a retry re-using a
-                // disposed instance.
-                bool ownsProvider = false;
-
-                try
+                await Task.Run(async () =>
                 {
-                    // Open before the provider goes live, so every live edge that races
-                    // the walk below is recorded (ADR-0087 D2). Closed in the finally so
-                    // a failed start does not leave the window latched open for the
-                    // retry, which would make the retry walk skip real devices.
-                    OpenSnapshotWindow();
+                    IDeviceMonitorProvider? provider = null;
 
-                    // 1. Start event watchers FIRST so no events are lost
-                    provider =
-                        _monitorOverride
-                        ?? _monitorFactory?.Invoke()
-                        ?? DeviceProviderFactory.GetMonitorProvider();
+                    // True only when THIS attempt created the provider. A caller-supplied
+                    // one (from the injecting constructor, which is public) belongs to the
+                    // caller — disposing it on rollback would leave a retry re-using a
+                    // disposed instance.
+                    bool ownsProvider = false;
 
-                    // Everything except a caller-supplied instance is ours.
-                    ownsProvider = _monitorOverride is null;
+                    try
+                    {
+                        // Snapshot window was already opened atomically by BeginStart before
+                        // the provider goes live, so every live edge that races the walk
+                        // below is recorded (ADR-0087 D2). Closed in the finally so a failed
+                        // start does not leave the window latched open for the retry.
 
-                    provider.DeviceAppeared += OnProviderAppeared;
-                    provider.DeviceDisappeared += OnProviderDisappeared;
-                    provider.DeviceActivated += OnProviderActivated;
-                    provider.DeviceDeactivated += OnProviderDeactivated;
-                    provider.DevicePropertyChanged += OnProviderPropertyChanged;
+                        // 1. Start event watchers FIRST so no events are lost
+                        provider =
+                            _monitorOverride
+                            ?? _monitorFactory?.Invoke()
+                            ?? DeviceProviderFactory.GetMonitorProvider();
 
-                    // When trackers or group trackers are registered, the OS subscription
-                    // must be unfiltered so that events for all tracked categories arrive.
-                    // The watcher-level filter still applies to global events in-memory.
-                    // Since ADR-0054 removed the Windows whole-tree property scan, this
-                    // breadth no longer feeds any periodic re-walk — it only widens live
-                    // event fan-out (and, on Linux/macOS, the subsystem/class subscription).
-                    var providerFilter = (_trackers.Count > 0 || _multiTrackers.Count > 0)
-                        ? new DeviceFilter() : _filter;
-                    await provider.StartAsync(providerFilter, ct).ConfigureAwait(false);
+                        // Everything except a caller-supplied instance is ours.
+                        ownsProvider = _monitorOverride is null;
 
-                    // 2. Snapshot already-active devices via the query provider
-                    //    Events that arrive during the snapshot are handled by the
-                    //    monitor provider above — the watcher-then-snapshot ordering
-                    //    guarantees no device is missed.
-                    await SnapshotCurrentDevicesAsync(ct).ConfigureAwait(false);
-                }
-                catch
-                {
-                    await RollBackAttemptAsync(provider, ownsProvider).ConfigureAwait(false);
-                    throw;
-                }
-                finally
-                {
-                    CloseSnapshotWindow();
-                }
+                        provider.DeviceAppeared += OnProviderAppeared;
+                        provider.DeviceDisappeared += OnProviderDisappeared;
+                        provider.DeviceActivated += OnProviderActivated;
+                        provider.DeviceDeactivated += OnProviderDeactivated;
+                        provider.DevicePropertyChanged += OnProviderPropertyChanged;
 
-                // Commit. _provider before _started: DisposeAsync releases on the
-                // provider being non-null, so publishing the flag first would open a
-                // window where a concurrent dispose sees a started watcher with no
-                // provider to release.
-                _provider = provider;
-                _started = true;
-            }, ct).ConfigureAwait(false);
+                        // When trackers or group trackers are registered, the OS subscription
+                        // must be unfiltered so that events for all tracked categories arrive.
+                        // The watcher-level filter still applies to global events in-memory.
+                        // Since ADR-0054 removed the Windows whole-tree property scan, this
+                        // breadth no longer feeds any periodic re-walk — it only widens live
+                        // event fan-out (and, on Linux/macOS, the subsystem/class subscription).
+                        var providerFilter = (_trackers.Count > 0 || _multiTrackers.Count > 0)
+                            ? new DeviceFilter() : _filter;
+                        await provider.StartAsync(providerFilter, ct).ConfigureAwait(false);
+
+                        // 2. Snapshot already-active devices via the query provider
+                        //    Events that arrive during the snapshot are handled by the
+                        //    monitor provider above — the watcher-then-snapshot ordering
+                        //    guarantees no device is missed.
+                        await SnapshotCurrentDevicesAsync(ct).ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        await RollBackAttemptAsync(provider, ownsProvider).ConfigureAwait(false);
+                        throw;
+                    }
+                    finally
+                    {
+                        Transition(static s => (WatcherLedger.CloseSnapshotWindow(s), 0));
+                    }
+
+                    // Commit. _provider before WatcherPhase.Running: DisposeAsync releases
+                    // on the provider being non-null, so publishing the phase first would
+                    // open a window where a concurrent dispose sees a started watcher with
+                    // no provider to release.
+                    _provider = provider;
+                    Transition(static s => (WatcherLedger.CommitStart(s), 0));
+                    committed = true;
+                }, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Also handles cancellation before Task.Run enters its lambda so Phase
+                // never stays stuck in Starting.
+                if (!committed)
+                    Transition(static s => (WatcherLedger.RollBackStart(s), 0));
+                throw;
+            }
 
             _logger.LogInformation("Device watcher started");
         }
@@ -1075,16 +1161,16 @@ public sealed class DeviceWatcher : IAsyncDisposable
     /// what guarantees no handler is still running when the caches are touched.
     /// </para>
     /// <para>
-    /// <b><see cref="_knownConnectedIds"/> is deliberately NOT cleared.</b> The
+    /// <b><see cref="WatcherLedger.KnownConnectedIds"/> is deliberately NOT cleared.</b> The
     /// handlers go live at the <c>+=</c> above, before <c>StartAsync</c> returns
     /// on either provider, so a live arrival during the attempt may already have
-    /// raised <see cref="Activated"/> to the consumer and recorded its id here.
+    /// raised <see cref="Activated"/> to the consumer and recorded its id there.
     /// Clearing it would make the eventual <see cref="Disappeared"/> find
     /// <c>wasConnected == false</c> and never cascade <see cref="Deactivated"/>,
     /// orphaning an event the consumer has already seen.
     /// </para>
     /// <para>
-    /// <see cref="_deviceCache"/> <i>is</i> cleared, because
+    /// <see cref="WatcherLedger.DeviceCache"/> <i>is</i> cleared, because
     /// <see cref="KnownDevices"/> documents itself as empty until a start
     /// settles, and a failed attempt must not leave it reporting a snapshot that
     /// never completed.
@@ -1125,8 +1211,7 @@ public sealed class DeviceWatcher : IAsyncDisposable
             }
         }
 
-        lock (_deviceCache)
-            _deviceCache.Clear();
+        Transition(static s => (WatcherLedger.RollBackStart(s), 0));
         ResetAttemptCounters();
 
         _logger.LogDebug("Rolled back a failed device-watcher start attempt");
@@ -1155,57 +1240,18 @@ public sealed class DeviceWatcher : IAsyncDisposable
 
         await foreach (var enumerated in queryProvider.EnumerateAsync(queryFilter, ct).ConfigureAwait(false))
         {
-            // Reconcile the walk's payload too (ADR-0087 D1), not just the live path.
-            //
-            // The walk raises Appeared directly rather than through OnProviderAppeared, so
-            // it bypassed the reconciliation. That was hidden while activity edges also
-            // populated the supersession set - the walk simply skipped an activated device.
-            // Once that was narrowed to presence edges only, and rightly so, nothing was
-            // left covering a walk payload captured before the live stream activated the
-            // device: it would publish IsActive == false for a device already running and
-            // demote it.
-            //
-            // Presence supersession and activity reconciliation each cover one axis, and
-            // both have to apply here for the pair to be complete.
-            var device = ReconcileActivity(enumerated);
-
-            // The live stream has already spoken for this id, and its verdict is newer
-            // than the payload this walk has been carrying since it enumerated (ADR-0087
-            // D2). Republishing ours would overwrite fresher truth with older truth.
-            // Skipping it also drops the duplicate Appeared the Activated guard below
-            // has always avoided on its own axis.
-            //
-            // The cache is deliberately not written here: the live handler already wrote
-            // a fresher payload for this id, and the walk one is the stale one. That does
-            // mean the cache keeps the notification-path payload rather than the richer
-            // enumeration one for these devices - a known and separate gap (#177).
-            bool supersededByLiveStream;
-            lock (_liveStreamHandledIds)
-                supersededByLiveStream = _liveStreamHandledIds.Contains(device.Id);
-
-            if (supersededByLiveStream)
+            var seen = StepLedger(new SnapshotDeviceSeen(enumerated));
+            if (seen.IsEmpty)
             {
                 _logger.LogDebug(
                     "Snapshot skipped, the live stream already reported it: {DeviceId} ({DeviceName})",
-                    device.Id, device.Name ?? "(unnamed)");
+                    enumerated.Id, enumerated.Name ?? "(unnamed)");
                 continue;
             }
 
-            // Seed the replay cache BEFORE anything is raised, and for every snapshot
-            // device rather than only those the watcher-level filter admits.
-            //
-            // Unfiltered because the tracker fan-out below is: a tracker can match a device
-            // this watcher's filter rejects, and Reconfigure replays from this cache, so
-            // caching only the filtered subset silently drops devices the tracker holds.
-            // Mirrors OnProviderPropertyChanged, which already caches unconditionally.
-            //
-            // Before, because a consumer can call Reconfigure from inside its Appeared
-            // handler. The raise is synchronous, so a cache write afterwards is too late -
-            // the replay would run against a cache that does not yet contain the device the
-            // handler was just told about.
-            lock (_deviceCache) _deviceCache[device.Id] = device;
+            var device = ((RaiseAppeared)seen[0]).Device;
 
-            // Global events: apply watcher-level filter
+            // Global events: apply watcher-level filter outside the ledger lock.
             bool announced = MatchesIsolated(device, nameof(Appeared));
             if (announced)
             {
@@ -1217,54 +1263,16 @@ public sealed class DeviceWatcher : IAsyncDisposable
                 RaiseIsolated(Appeared, new DeviceChangeEventArgs(device), nameof(Appeared), device.Id);
             }
 
-            // The raise above ran consumer code (#201). If the live stream spoke for this
-            // id while it ran, its verdict is newer than this payload, exactly as it would
-            // have been had it spoken before the check at the top of this loop (D2): stop
-            // here rather than announce activity for a device that may just have left,
-            // and leave its id out of _knownConnectedIds. If the live stream activated the
-            // device instead, the payload is reconciled against that before anything else
-            // sees it.
-            lock (_liveStreamHandledIds)
-                supersededByLiveStream = _liveStreamHandledIds.Contains(device.Id);
-
-            if (supersededByLiveStream)
+            // Re-check supersession and activity reconciliation in one atomic ledger
+            // transition after consumer code returned (#201, ADR-0087 D1/D2). Active
+            // devices enter KnownConnectedIds unconditionally regardless of the watcher
+            // filter so tracker-matched devices still cascade Deactivated on Disappeared (#368).
+            var afterEffects = StepAndDrain(new SnapshotDeviceAfterAppeared(device), watcherMatchOverride: announced);
+            if (afterEffects.IsEmpty)
             {
                 _logger.LogDebug(
                     "Snapshot fan-out skipped, the live stream reported it during the raise: {DeviceId} ({DeviceName})",
                     device.Id, device.Name ?? "(unnamed)");
-                continue;
-            }
-
-            device = ReconcileActivity(device);
-
-            if (announced && device.IsActive)
-            {
-                // Guard on the Add, exactly as OnProviderActivated does. The provider
-                // goes live before the snapshot walk begins, so a device that arrived
-                // during the walk has already had Activated raised; without this the
-                // snapshot raises it a second time.
-                bool isNew;
-                lock (_knownConnectedIds)
-                    isNew = _knownConnectedIds.Add(device.Id);
-
-                if (isNew)
-                {
-                    Interlocked.Increment(ref _activatedEventCount);
-                    RaiseIsolated(Activated, new DeviceChangeEventArgs(device), nameof(Activated), device.Id);
-                }
-            }
-
-            // Per-tracker fan-out: always notify appeared
-            FanOutAppeared(device);
-
-            // Per-group-tracker fan-out: always notify appeared
-            FanOutGroupAppeared(device);
-
-            // Per-tracker fan-out: notify activated if active
-            if (device.IsActive)
-            {
-                FanOutActivated(device);
-                FanOutGroupActivated(device);
             }
         }
 
@@ -1300,44 +1308,45 @@ public sealed class DeviceWatcher : IAsyncDisposable
     /// </summary>
     public async ValueTask DisposeAsync()
     {
-        if (_disposed) return;
+        if (ReadLedger().Phase == WatcherPhase.Disposed) return;
 
         await _lifecycleLock.WaitAsync().ConfigureAwait(false);
-        bool weDisposedIt = false;
         try
         {
-            if (_disposed) return;
+            if (ReadLedger().Phase == WatcherPhase.Disposed) return;
 
-            if (_started)
+            if (ReadLedger().Phase == WatcherPhase.Running)
             {
                 _logger.LogInformation(
                     "Stopping device watcher. Events raised - Appeared: {AppearedCount}, Activated: {ActivatedCount}, Deactivated: {DeactivatedCount}, Disappeared: {DisappearedCount}",
                     _appearedEventCount, _activatedEventCount, _deactivatedEventCount, _disappearedEventCount);
             }
 
-            // Keyed on the resource, not the flag. A start attempt now commits
-            // _started only after it succeeds, so a rollback that failed to null
-            // _provider would otherwise leak its cfgmgr32 registration or udev fd
-            // with no second chance to release it.
+            // Keyed on the resource, not the flag. A start attempt commits
+            // WatcherPhase.Running only after it succeeds, so a rollback that failed
+            // to null _provider would otherwise leak its cfgmgr32 registration or
+            // udev fd with no second chance to release it.
+            if (_provider is not null)
             {
-                if (_provider is not null)
-                {
-                    _provider.DeviceAppeared -= OnProviderAppeared;
-                    _provider.DeviceDisappeared -= OnProviderDisappeared;
-                    _provider.DeviceActivated -= OnProviderActivated;
-                    _provider.DeviceDeactivated -= OnProviderDeactivated;
-                    _provider.DevicePropertyChanged -= OnProviderPropertyChanged;
-                    await _provider.DisposeAsync().ConfigureAwait(false);
-                    _provider = null;
-                }
-
-                lock (_knownConnectedIds) _knownConnectedIds.Clear();
-                _started = false;
+                _provider.DeviceAppeared -= OnProviderAppeared;
+                _provider.DeviceDisappeared -= OnProviderDisappeared;
+                _provider.DeviceActivated -= OnProviderActivated;
+                _provider.DeviceDeactivated -= OnProviderDeactivated;
+                _provider.DevicePropertyChanged -= OnProviderPropertyChanged;
+                await _provider.DisposeAsync().ConfigureAwait(false);
+                _provider = null;
             }
+
+            // Transition out of Running and clear KnownConnectedIds before unbinding
+            // trackers, keeping Disposed unset until unbinding finishes so concurrent
+            // DisposeAsync callers still wait on _lifecycleLock and an Unbind subscriber
+            // attempting AddTracker hits _trackersReleased (ObjectDisposedException)
+            // rather than ThrowIfStarted (InvalidOperationException).
+            Transition(static s => (WatcherLedger.Stop(s), 0));
 
             // Unbind all trackers — sets them inert (IsPresent/IsActive → false,
             // subscribers notified) but leaves event wiring intact for re-use.
-            // Must happen regardless of _started: Track() calls Bind() before
+            // Must happen regardless of phase: Track() calls Bind() before
             // StartAsync(), so trackers are bound even if the watcher never started.
             // Isolated (#143): Unbind notifies subscribers, so it runs consumer
             // code on the disposal path. An unisolated throw would abandon the
@@ -1378,130 +1387,47 @@ public sealed class DeviceWatcher : IAsyncDisposable
                 catch (Exception ex) { LogFanOutFaulted(ex, "Unbind", "group tracker", group.Name, "(none)"); }
             }
 
-            _disposed = true;
-            weDisposedIt = true;
+            Transition(static s => (WatcherLedger.Dispose(s), 0));
             _logger.LogDebug("Device watcher disposed");
         }
         finally
         {
-            // Only the thread that actually performed disposal should release and
-            // dispose the semaphore. Concurrent calls that find _disposed already
-            // true return early; the semaphore is already disposed at that point,
-            // so attempting Release() would throw ObjectDisposedException.
-            if (weDisposedIt)
-            {
-                _lifecycleLock.Release();
-                _lifecycleLock.Dispose();
-            }
+            // Never dispose _lifecycleLock (#262): waiters queued behind DisposeAsync
+            // need to acquire and release it cleanly to observe WatcherPhase.Disposed.
+            _lifecycleLock.Release();
         }
     }
 
     // ── Internal — provider event handlers ───────────────────────────────
 
-    // The watcher, not the provider, is the authority on activity (ADR-0087 D1). It
-    // owns _knownConnectedIds and already cascades Deactivated from Disappeared, so it
-    // is the one place that knows whether an Activated has been retracted.
-    //
-    // A presence edge can carry a payload built before the device started - the OS
-    // reports "in the device tree, not yet started" as a real state, and the startup
-    // walk can capture a device mid-transition. Left alone, that stale IsActive=false
-    // reaches DeviceTrackerResolution, whose Resolve() reads IsActive off the shared
-    // snapshot, and demotes a running device to Present with no way back (#177).
-    //
-    // Reconciling here rather than in the tracker covers trackers, group trackers and
-    // the public Appeared event in one place. Consumers that read IsActive straight off
-    // the event - readiness gates especially - are exactly the ones a tracker-layer fix
-    // would have missed.
-    //
-    // Only ever upgrades, and only against an Activated that has not been retracted:
-    // both Deactivated and Disappeared remove the id from _knownConnectedIds first.
-    private DeviceInfo ReconcileActivity(DeviceInfo device)
-    {
-        if (device.IsActive) return device;
-
-        bool knownActive;
-        lock (_knownConnectedIds) knownActive = _knownConnectedIds.Contains(device.Id);
-        if (!knownActive) return device;
-
-        _logger.LogDebug(
-            "Reconciled a stale inactive presence payload for a device held as active: {DeviceId}",
-            device.Id);
-        return device with { IsActive = true };
-    }
-
     private void OnProviderAppeared(object? sender, DeviceChangeEventArgs e)
     {
-        NoteLiveStreamHandled(e.Device.Id);
-
-        var reconciled = ReconcileActivity(e.Device);
-        if (!ReferenceEquals(reconciled, e.Device))
-            e = new DeviceChangeEventArgs(reconciled);
-
-        // Arrival maintains the replay cache (ADR-0087 D3). Without this a device that
-        // arrived live is invisible to ReplayKnownDevicesTo, so a Reconfigure erases it.
-        lock (_deviceCache) _deviceCache[e.Device.Id] = e.Device;
-
-        if (MatchesIsolated(e.Device, nameof(Appeared)))
+        lock (_ledgerLock)
         {
-            Interlocked.Increment(ref _appearedEventCount);
-            _logger.LogDebug("Device appeared (event #{Count}): {DeviceId} ({DeviceName})",
-                _appearedEventCount, e.Device.Id, e.Device.Name ?? "(unnamed)");
-            RaiseIsolated(Appeared, e, nameof(Appeared), e.Device.Id);
-        }
-        else
-        {
-            _logger.LogTrace("Device appeared but filtered out: {DeviceId} ({DeviceName})",
-                e.Device.Id, e.Device.Name ?? "(unnamed)");
+            var step = WatcherLedger.Step(_ledger, new LiveAppeared(e.Device));
+            Volatile.Write(ref _ledger, step.Ledger);
+            if (step.Effects.IsEmpty)
+                return;
+
+            foreach (var effect in step.Effects)
+                _effectQueue.Enqueue(QueuedItem.ForEffect(effect));
+
+            // Queue the post-raise re-check immediately behind RaiseAppeared under
+            // the same lock so it runs strictly after RaiseAppeared executes, even
+            // when another thread is currently draining _effectQueue (#201).
+            _effectQueue.Enqueue(QueuedItem.AfterAppeared(((RaiseAppeared)step.Effects[0]).Device));
+
+            if (_drainingEffects)
+                return;
+
+            _drainingEffects = true;
         }
 
-        // The raise above ran consumer code, and a concurrent edge for this id may have
-        // landed while it ran (#201). The trackers get the freshest verdict this watcher
-        // holds, not the one captured at the top of the handler.
-        if (!TryReconcileForFanOut(e.Device, out var forTrackers)) return;
-
-        FanOutAppeared(forTrackers);
-        FanOutGroupAppeared(forTrackers);
-    }
-
-    // Re-checks both axes for a presence payload that is about to be fanned out, after
-    // the public raise has released the thread to consumer code. Presence: a Disappeared
-    // that landed in between pruned the replay cache (ADR-0087 D3), and its own fan-out
-    // found nothing to remove, so announcing the device now would resurrect it in every
-    // tracker. Activity: an Activated that landed in between put the id in
-    // _knownConnectedIds, and fanning out the payload reconciled before it would demote
-    // the tracker it just activated, after which the dedup guard in OnProviderActivated
-    // blocks any recovery. Neither check is an ordering guarantee (#201 is); both remove
-    // a permanent outcome.
-    private bool TryReconcileForFanOut(DeviceInfo device, out DeviceInfo reconciled)
-    {
-        bool stillPresent;
-        lock (_deviceCache) stillPresent = _deviceCache.ContainsKey(device.Id);
-        if (!stillPresent)
-        {
-            _logger.LogDebug(
-                "Fan-out skipped, the device left during its own Appeared raise: {DeviceId} ({DeviceName})",
-                device.Id, device.Name ?? "(unnamed)");
-            reconciled = device;
-            return false;
-        }
-
-        reconciled = ReconcileActivity(device);
-        return true;
+        DrainEffects();
     }
 
     private void OnProviderActivated(object? sender, DeviceChangeEventArgs e)
     {
-        // An Activated edge whose own payload says the device is not active is not
-        // evidence of activity (#202), and is treated as no edge at all: nothing below
-        // runs, including the replay-cache write, which would otherwise hand a later
-        // Reconfigure an inactive snapshot for a device this handler has just declined
-        // to call inactive. Two provider raise sites do not gate on the flag, and on
-        // Windows the flag comes from a status read that reports false when the read
-        // fails. The pure core already refuses to resolve such a payload as Active
-        // (ADR-0087, rejected Option 1, says why that fail-safe stays). What must not
-        // happen here is the id entering _knownConnectedIds: the dedup guard below would
-        // then swallow the genuine activation when it arrives, and on Windows nothing
-        // else ever repairs it (ADR-0054).
         if (!e.Device.IsActive)
         {
             _logger.LogDebug(
@@ -1510,125 +1436,125 @@ public sealed class DeviceWatcher : IAsyncDisposable
             return;
         }
 
-        // Activation maintains the replay cache (ADR-0087 D3). Written before the
-        // dedup returns, so a re-raise for an already-known device still refreshes it.
-        lock (_deviceCache) _deviceCache[e.Device.Id] = e.Device;
-
-        // _knownConnectedIds.Add returns false when the ID is already present, so a
-        // device that is already known-active does not re-raise Activated. The Windows
-        // case this was written for (a DEVICEINTERFACEARRIVAL and a
-        // DEVICEINSTANCESTARTED both firing for one hard plug-in) no longer exists —
-        // issue #177 removed the interface registration — but the guard still holds
-        // for providers that can report activation more than once.
-        bool isNew;
-        lock (_knownConnectedIds)
-            isNew = _knownConnectedIds.Add(e.Device.Id);
-
-        if (!isNew) return;
-
-        if (MatchesIsolated(e.Device, nameof(Activated)))
-        {
-            Interlocked.Increment(ref _activatedEventCount);
-            _logger.LogDebug("Device activated (event #{Count}): {DeviceId} ({DeviceName})",
-                _activatedEventCount, e.Device.Id, e.Device.Name ?? "(unnamed)");
-            RaiseIsolated(Activated, e, nameof(Activated), e.Device.Id);
-        }
-        else
-        {
-            _logger.LogTrace("Device activated but filtered out: {DeviceId} ({DeviceName})",
-                e.Device.Id, e.Device.Name ?? "(unnamed)");
-        }
-
-        FanOutActivated(e.Device);
-        FanOutGroupActivated(e.Device);
+        StepAndDrain(new LiveActivated(e.Device));
     }
 
-    private void OnProviderDeactivated(object? sender, DeviceChangeEventArgs e)
+    private void OnProviderDeactivated(object? sender, DeviceChangeEventArgs e) =>
+        StepAndDrain(new LiveDeactivated(e.Device));
+
+    private void OnProviderDisappeared(object? sender, DeviceChangeEventArgs e) =>
+        StepAndDrain(new LiveDisappeared(e.Device));
+
+    private void OnProviderPropertyChanged(object? sender, DeviceModificationEventArgs e) =>
+        StepAndDrain(new LivePropertyChanged(e.Previous, e.Current));
+
+    // ── Internal — effect execution ────────────────────────────────────
+
+    private void ExecuteEffect(WatcherEffect effect, bool? watcherMatchOverride = null)
     {
-
-        // Retracts the activity assertion ReconcileActivity reads, so a presence edge
-        // arriving after this one is no longer upgraded.
-        lock (_knownConnectedIds) _knownConnectedIds.Remove(e.Device.Id);
-
-        lock (_deviceCache) _deviceCache[e.Device.Id] = e.Device;
-
-        if (MatchesIsolated(e.Device, nameof(Deactivated)))
+        switch (effect)
         {
-            Interlocked.Increment(ref _deactivatedEventCount);
-            _logger.LogDebug("Device deactivated (event #{Count}): {DeviceId} ({DeviceName})",
-                _deactivatedEventCount, e.Device.Id, e.Device.Name ?? "(unnamed)");
-            RaiseIsolated(Deactivated, e, nameof(Deactivated), e.Device.Id);
+            case RaiseAppeared e:
+                if (watcherMatchOverride ?? MatchesIsolated(e.Device, nameof(Appeared)))
+                {
+                    Interlocked.Increment(ref _appearedEventCount);
+                    _logger.LogDebug("Device appeared (event #{Count}): {DeviceId} ({DeviceName})",
+                        _appearedEventCount, e.Device.Id, e.Device.Name ?? "(unnamed)");
+                    RaiseIsolated(Appeared, new DeviceChangeEventArgs(e.Device), nameof(Appeared), e.Device.Id);
+                }
+                else
+                {
+                    _logger.LogTrace("Device appeared but filtered out: {DeviceId} ({DeviceName})",
+                        e.Device.Id, e.Device.Name ?? "(unnamed)");
+                }
+                break;
+
+            case RaiseActivated e:
+                if (watcherMatchOverride ?? MatchesIsolated(e.Device, nameof(Activated)))
+                {
+                    Interlocked.Increment(ref _activatedEventCount);
+                    _logger.LogDebug("Device activated (event #{Count}): {DeviceId} ({DeviceName})",
+                        _activatedEventCount, e.Device.Id, e.Device.Name ?? "(unnamed)");
+                    RaiseIsolated(Activated, new DeviceChangeEventArgs(e.Device), nameof(Activated), e.Device.Id);
+                }
+                else
+                {
+                    _logger.LogTrace("Device activated but filtered out: {DeviceId} ({DeviceName})",
+                        e.Device.Id, e.Device.Name ?? "(unnamed)");
+                }
+                break;
+
+            case RaiseDeactivated e:
+                if (MatchesIsolated(e.Device, nameof(Deactivated)))
+                {
+                    Interlocked.Increment(ref _deactivatedEventCount);
+                    if (e.IsCascade)
+                    {
+                        _logger.LogDebug("Device deactivated (cascade from disappeared): {DeviceId} ({DeviceName})",
+                            e.Device.Id, e.Device.Name ?? "(unnamed)");
+                    }
+                    else
+                    {
+                        _logger.LogDebug("Device deactivated (event #{Count}): {DeviceId} ({DeviceName})",
+                            _deactivatedEventCount, e.Device.Id, e.Device.Name ?? "(unnamed)");
+                    }
+                    RaiseIsolated(Deactivated, new DeviceChangeEventArgs(e.Device), nameof(Deactivated), e.Device.Id);
+                }
+                else if (!e.IsCascade)
+                {
+                    _logger.LogTrace("Device deactivated but filtered out: {DeviceId} ({DeviceName})",
+                        e.Device.Id, e.Device.Name ?? "(unnamed)");
+                }
+                break;
+
+            case RaiseDisappeared e:
+                if (MatchesIsolated(e.Device, nameof(Disappeared)))
+                {
+                    Interlocked.Increment(ref _disappearedEventCount);
+                    _logger.LogDebug("Device disappeared (event #{Count}): {DeviceId} ({DeviceName})",
+                        _disappearedEventCount, e.Device.Id, e.Device.Name ?? "(unnamed)");
+                    RaiseIsolated(Disappeared, new DeviceChangeEventArgs(e.Device), nameof(Disappeared), e.Device.Id);
+                }
+                else
+                {
+                    _logger.LogTrace("Device disappeared but filtered out: {DeviceId} ({DeviceName})",
+                        e.Device.Id, e.Device.Name ?? "(unnamed)");
+                }
+                break;
+
+            case RaisePropertyChanged e:
+                if (MatchesIsolated(e.Current, nameof(PropertyChanged)))
+                {
+                    var args = new DevicePropertyChangedEventArgs(e.Previous, e.Current, e.ChangedProperties);
+                    RaiseIsolated(PropertyChanged, args, nameof(PropertyChanged), e.Current.Id);
+                }
+                break;
+
+            case FanOutAppeared e:
+                NotifyTrackersAppeared(e.Device);
+                FanOutGroupAppeared(e.Device);
+                break;
+
+            case FanOutActivated e:
+                NotifyTrackersActivated(e.Device);
+                FanOutGroupActivated(e.Device);
+                break;
+
+            case FanOutDeactivated e:
+                NotifyTrackersDeactivated(e.Device);
+                FanOutGroupDeactivated(e.Device);
+                break;
+
+            case FanOutDisappeared e:
+                NotifyTrackersDisappeared(e.Device);
+                FanOutGroupDisappeared(e.Device);
+                break;
+
+            case FanOutPropertyChanged e:
+                NotifyTrackersPropertyChanged(e.Previous, e.Current, e.ChangedProperties);
+                FanOutGroupPropertyChanged(e.Previous, e.Current, e.ChangedProperties);
+                break;
         }
-        else
-        {
-            _logger.LogTrace("Device deactivated but filtered out: {DeviceId} ({DeviceName})",
-                e.Device.Id, e.Device.Name ?? "(unnamed)");
-        }
-
-        FanOutDeactivated(e.Device);
-        FanOutGroupDeactivated(e.Device);
-    }
-
-    private void OnProviderDisappeared(object? sender, DeviceChangeEventArgs e)
-    {
-        NoteLiveStreamHandled(e.Device.Id);
-
-        // Removal prunes the replay cache (ADR-0087 D3). Without this a Reconfigure
-        // replays a device the tracker had already correctly dropped, resurrecting it.
-        lock (_deviceCache) _deviceCache.Remove(e.Device.Id);
-
-        // If this device was active, cascade a Deactivated event first.
-        // The Remove must be atomic with the check to avoid double-cascades
-        // when a Deactivated + Disappeared arrive on concurrent threads.
-        bool wasConnected;
-        lock (_knownConnectedIds) wasConnected = _knownConnectedIds.Remove(e.Device.Id);
-        if (wasConnected)
-        {
-            if (MatchesIsolated(e.Device, nameof(Deactivated)))
-            {
-                Interlocked.Increment(ref _deactivatedEventCount);
-                _logger.LogDebug("Device deactivated (cascade from disappeared): {DeviceId} ({DeviceName})",
-                    e.Device.Id, e.Device.Name ?? "(unnamed)");
-                RaiseIsolated(Deactivated, e, nameof(Deactivated), e.Device.Id);
-            }
-
-            FanOutDeactivated(e.Device);
-            FanOutGroupDeactivated(e.Device);
-        }
-
-        if (MatchesIsolated(e.Device, nameof(Disappeared)))
-        {
-            Interlocked.Increment(ref _disappearedEventCount);
-            _logger.LogDebug("Device disappeared (event #{Count}): {DeviceId} ({DeviceName})",
-                _disappearedEventCount, e.Device.Id, e.Device.Name ?? "(unnamed)");
-            RaiseIsolated(Disappeared, e, nameof(Disappeared), e.Device.Id);
-        }
-        else
-        {
-            _logger.LogTrace("Device disappeared but filtered out: {DeviceId} ({DeviceName})",
-                e.Device.Id, e.Device.Name ?? "(unnamed)");
-        }
-
-        FanOutDisappeared(e.Device);
-        FanOutGroupDisappeared(e.Device);
-    }
-
-    private void OnProviderPropertyChanged(object? sender, DeviceModificationEventArgs e)
-    {
-        // Update the cache regardless of filter — trackers may be watching
-        // devices that don't match the watcher-level filter.
-        lock (_deviceCache) _deviceCache[e.Current.Id] = e.Current;
-
-        var changedProperties = DeviceInfoDiff.Compute(e.Previous, e.Current);
-        if (changedProperties.Count == 0) return;
-
-        var args = new DevicePropertyChangedEventArgs(e.Previous, e.Current, changedProperties);
-
-        if (MatchesIsolated(e.Current, nameof(PropertyChanged)))
-            RaiseIsolated(PropertyChanged, args, nameof(PropertyChanged), e.Current.Id);
-
-        FanOutPropertyChanged(e.Previous, e.Current, changedProperties);
-        FanOutGroupPropertyChanged(e.Previous, e.Current, changedProperties);
     }
 
     // ── Internal — filter isolation ─────────────────────────────────────
@@ -1767,16 +1693,16 @@ public sealed class DeviceWatcher : IAsyncDisposable
 
     // ── Internal — tracker fan-out ─────────────────────────────────────
 
-    private void FanOutAppeared(DeviceInfo device) =>
+    private void NotifyTrackersAppeared(DeviceInfo device) =>
         FanOutToTrackers(device, static (t, d) => t.OnDeviceAppeared(d), nameof(Appeared));
 
-    private void FanOutActivated(DeviceInfo device) =>
+    private void NotifyTrackersActivated(DeviceInfo device) =>
         FanOutToTrackers(device, static (t, d) => t.OnDeviceConnected(d), nameof(Activated));
 
-    private void FanOutDeactivated(DeviceInfo device) =>
+    private void NotifyTrackersDeactivated(DeviceInfo device) =>
         FanOutToTrackers(device, static (t, d) => t.OnDeviceDisconnected(d), nameof(Deactivated));
 
-    private void FanOutDisappeared(DeviceInfo device) =>
+    private void NotifyTrackersDisappeared(DeviceInfo device) =>
         FanOutToTrackers(device, static (t, d) => t.OnDeviceDisappeared(d), nameof(Disappeared));
 
     /// <summary>
@@ -1807,7 +1733,7 @@ public sealed class DeviceWatcher : IAsyncDisposable
         }
     }
 
-    private void FanOutPropertyChanged(DeviceInfo previous, DeviceInfo current, IReadOnlySet<string> changedProperties)
+    private void NotifyTrackersPropertyChanged(DeviceInfo previous, DeviceInfo current, IReadOnlySet<string> changedProperties)
     {
         foreach (var tracker in TrackerSnapshot())
         {
@@ -1868,13 +1794,13 @@ public sealed class DeviceWatcher : IAsyncDisposable
 
     private void ThrowIfStarted()
     {
-        if (_started)
+        if (ReadLedger().Phase is WatcherPhase.Starting or WatcherPhase.Running)
             throw new InvalidOperationException("Cannot modify filters after the watcher has started.");
     }
 
     private void ThrowIfDisposed()
     {
-        if (_disposed)
+        if (ReadLedger().Phase == WatcherPhase.Disposed)
             throw new ObjectDisposedException(nameof(DeviceWatcher));
     }
 }
