@@ -437,6 +437,8 @@ internal sealed record PreviewLifecycleCore
         if (Phase != PreviewLifecyclePhase.Opening || generation != ActiveHostGeneration)
             return NoOp();
 
+        bool superseded = !MatchesActiveDesired();
+
         var cleared = this with
         {
             Phase = PreviewLifecyclePhase.Idle,
@@ -445,7 +447,7 @@ internal sealed record PreviewLifecycleCore
             ReportedFormatStreamGeneration = null,
         };
 
-        if (!MatchesActiveDesired())
+        if (superseded)
         {
             // Superseded or detached open (often OperationCanceledException):
             // do not surface its error, and immediately open whatever is now desired.

@@ -476,5 +476,9 @@ public sealed class PreviewLifecycleCoreTests
         Assert.Same(err, state.LastError);
         Assert.Equal("Failed to start: no device", state.StatusDescription);
         Assert.False(state.ShouldTickRenderTimer());
+        Assert.Empty(failStep.Effects.OfType<PreviewEffect.OpenHost>());
+        var update = Assert.Single(failStep.Effects.OfType<PreviewEffect.UpdateStatus>());
+        Assert.False(update.IsLive);
+        Assert.Same(err, update.LastError);
     }
 }
