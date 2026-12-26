@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Extensions.Time.Testing;
+using Periphery.Testing;
 using Xunit;
 
 namespace Periphery.Bootloader.Tests;
@@ -187,5 +189,197 @@ public class BootloaderEntryOrchestratorTests
                 waitSource: _ => source));
 
         Assert.Contains("did not re-enumerate", ex.Message);
+    }
+
+    // ── Regression tests for #371 ───────────────────────────────────────────────────────────────
+
+    private sealed class TrackingWaitSource(Func<CancellationToken, Task>? onStart = null) : IDeviceWaitSource
+    {
+        public event Action<DeviceInfo>? Appeared;
+        public event Action<string>? Disappeared;
+
+        public int AppearedSubscriberCount => Appeared?.GetInvocationList().Length ?? 0;
+        public int DisappearedSubscriberCount => Disappeared?.GetInvocationList().Length ?? 0;
+
+        public Task StartAsync(CancellationToken ct) => onStart?.Invoke(ct) ?? Task.CompletedTask;
+        public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        public void Fire(DeviceInfo d) => Appeared?.Invoke(d);
+    }
+
+    private sealed class RacingTimerTimeProvider(
+        Action? beforeDeadlineFired = null,
+        Action? afterDeadlineFired = null) : FakeTimeProvider
+    {
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) =>
+            base.CreateTimer(s =>
+            {
+                beforeDeadlineFired?.Invoke();
+                callback(s);
+                afterDeadlineFired?.Invoke();
+            }, state, dueTime, period);
+    }
+
+    [Fact]
+    public async Task RunAsync_preserves_match_when_correlation_wins_on_deadline_tick()
+    {
+        var source = new TrackingWaitSource();
+        var timeout = TimeSpan.FromSeconds(5);
+        // Correlation arrives on the same tick just before the deadline cancels; deadline cancellation
+        // must not override the completed correlation.
+        var time = new RacingTimerTimeProvider(beforeDeadlineFired: () => source.Fire(Boot));
+        DeviceInfo? flashed = null;
+
+        var entry = new FakeEntry("Treehopper", d => d.Id == "app",
+            new DeviceFilter().WithUsbId("10C4", "EAC9"),
+            _ => Task.CompletedTask);
+
+        // StartAsync and EnterAsync complete synchronously, so by the time run is returned
+        // WaitForDeviceAsync is already suspended awaiting done.Task with deadline registered.
+        var run = BootloaderEntryOrchestrator.RunAsync<string>(
+            entry, App,
+            flash: (dev, ct) => { flashed = dev; return Task.FromResult("ok"); },
+            options: new BootloaderEntryOptions { BootloaderTimeout = timeout, TimeProvider = time },
+            waitSource: _ => source);
+
+        Assert.False(run.IsCompleted);
+        time.Advance(timeout);
+
+        var result = await run.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal("ok", result.FlashResult);
+        Assert.Equal("boot", flashed!.Id);
+        Assert.Equal(0, source.AppearedSubscriberCount);
+        Assert.Equal(0, source.DisappearedSubscriberCount);
+    }
+
+    [Fact]
+    public async Task RunAsync_times_out_when_appearance_arrives_after_deadline_wins_gate()
+    {
+        var source = new TrackingWaitSource();
+        var timeout = TimeSpan.FromSeconds(5);
+        bool flashCalled = false;
+        // Deadline commits TimedOut under the gate first; the immediately following appearance on the
+        // same thread must be ignored rather than overriding the timeout.
+        var time = new RacingTimerTimeProvider(afterDeadlineFired: () => source.Fire(Boot));
+
+        var entry = new FakeEntry("Treehopper", d => d.Id == "app",
+            new DeviceFilter().WithUsbId("10C4", "EAC9"),
+            _ => Task.CompletedTask);
+
+        var run = BootloaderEntryOrchestrator.RunAsync<string>(
+            entry, App,
+            flash: (dev, ct) => { flashCalled = true; return Task.FromResult("ok"); },
+            options: new BootloaderEntryOptions { BootloaderTimeout = timeout, TimeProvider = time },
+            waitSource: _ => source);
+
+        Assert.False(run.IsCompleted);
+        time.Advance(timeout);
+
+        var ex = await Assert.ThrowsAsync<BootloaderEntryException>(() => run.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Contains("did not re-enumerate", ex.Message);
+        Assert.False(flashCalled);
+        Assert.Equal(0, source.AppearedSubscriberCount);
+        Assert.Equal(0, source.DisappearedSubscriberCount);
+    }
+
+    [Fact]
+    public async Task RunAsync_unsubscribes_wait_source_handlers_on_success()
+    {
+        var source = new TrackingWaitSource();
+        var entry = new FakeEntry("Treehopper", d => d.Id == "app",
+            new DeviceFilter().WithUsbId("10C4", "EAC9"),
+            _ => { source.Fire(Boot); return Task.CompletedTask; });
+
+        var result = await BootloaderEntryOrchestrator.RunAsync<string>(
+            entry, App,
+            flash: (dev, ct) => Task.FromResult("ok"),
+            waitSource: _ => source);
+
+        Assert.Equal("ok", result.FlashResult);
+        Assert.Equal(0, source.AppearedSubscriberCount);
+        Assert.Equal(0, source.DisappearedSubscriberCount);
+    }
+
+    [Fact]
+    public async Task RunAsync_unsubscribes_wait_source_handlers_on_timeout()
+    {
+        var source = new TrackingWaitSource();
+        var time = new TimerSignalingFakeTimeProvider();
+        var entry = new FakeEntry("Treehopper", d => d.Id == "app",
+            new DeviceFilter().WithUsbId("10C4", "EAC9"),
+            _ => Task.CompletedTask);
+
+        await Assert.ThrowsAsync<BootloaderEntryException>(() =>
+            time.RunAdvancingAsync(() => BootloaderEntryOrchestrator.RunAsync<string>(
+                entry, App,
+                flash: (dev, ct) => Task.FromResult("ok"),
+                options: new BootloaderEntryOptions { BootloaderTimeout = TimeSpan.FromSeconds(5), TimeProvider = time },
+                waitSource: _ => source)));
+
+        Assert.Equal(0, source.AppearedSubscriberCount);
+        Assert.Equal(0, source.DisappearedSubscriberCount);
+    }
+
+    [Fact]
+    public async Task RunAsync_unsubscribes_wait_source_handlers_when_enter_throws()
+    {
+        var source = new TrackingWaitSource();
+        var entry = new FakeEntry("Treehopper", d => d.Id == "app",
+            new DeviceFilter().WithUsbId("10C4", "EAC9"),
+            _ => throw new InvalidOperationException("boom"));
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            BootloaderEntryOrchestrator.RunAsync<string>(
+                entry, App,
+                flash: (dev, ct) => Task.FromResult("ok"),
+                waitSource: _ => source));
+
+        Assert.Equal(0, source.AppearedSubscriberCount);
+        Assert.Equal(0, source.DisappearedSubscriberCount);
+    }
+
+    [Fact]
+    public async Task RunAsync_unsubscribes_wait_source_handlers_when_start_throws()
+    {
+        var source = new TrackingWaitSource(_ => throw new InvalidOperationException("start failed"));
+        var entry = new FakeEntry("Treehopper", d => d.Id == "app",
+            new DeviceFilter().WithUsbId("10C4", "EAC9"),
+            _ => Task.CompletedTask);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            BootloaderEntryOrchestrator.RunAsync<string>(
+                entry, App,
+                flash: (dev, ct) => Task.FromResult("ok"),
+                waitSource: _ => source));
+
+        Assert.Equal(0, source.AppearedSubscriberCount);
+        Assert.Equal(0, source.DisappearedSubscriberCount);
+    }
+
+    [Fact]
+    public async Task RunAsync_unsubscribes_wait_source_handlers_when_cancelled()
+    {
+        var source = new TrackingWaitSource();
+        using var cts = new CancellationTokenSource();
+        var time = new TimerSignalingFakeTimeProvider();
+        var entry = new FakeEntry("Treehopper", d => d.Id == "app",
+            new DeviceFilter().WithUsbId("10C4", "EAC9"),
+            _ => Task.CompletedTask);
+
+        var run = BootloaderEntryOrchestrator.RunAsync<string>(
+            entry, App,
+            flash: (dev, ct) => Task.FromResult("ok"),
+            options: new BootloaderEntryOptions { BootloaderTimeout = TimeSpan.FromHours(1), TimeProvider = time },
+            waitSource: _ => source,
+            ct: cts.Token);
+
+        await time.NextTimerArmedAsync();
+        Assert.Equal(1, source.AppearedSubscriberCount);
+        Assert.Equal(1, source.DisappearedSubscriberCount);
+
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        Assert.Equal(0, source.AppearedSubscriberCount);
+        Assert.Equal(0, source.DisappearedSubscriberCount);
     }
 }
