@@ -142,6 +142,40 @@ public sealed class CameraSessionLifecycleTests
         Assert.Equal(2, backend.StopCaptureCalls);
     }
 
+    [Fact]
+    public async Task StopCaptureAsync_CalledDuringStart_StopsNewlyStartedCapture()
+    {
+        var inner = new InMemoryCameraBackend();
+        var backend = new HookedBackend(inner);
+        var startEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var startGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        backend.OnStartCapture = async _ =>
+        {
+            startEntered.TrySetResult();
+            await startGate.Task;
+        };
+
+        await using var session = await CreateSessionAsync(backend);
+
+        // Mode 2 is claimed and _stopLock is held inside backend StartCaptureAsync,
+        // before _captureGeneration is incremented.
+        var startTask = session.StartCaptureAsync();
+        await startEntered.Task.WaitAsync(Patience);
+
+        // StopCaptureAsync must wait for _stopLock and stop the newly started capture,
+        // not silently return due to a pre-lock stale generation snapshot.
+        var stopTask = session.StopCaptureAsync();
+        Assert.False(stopTask.IsCompleted);
+
+        startGate.SetResult();
+        await Task.WhenAll(startTask, stopTask).WaitAsync(Patience);
+
+        Assert.False(session.IsCapturing);
+        Assert.False(inner.IsCapturing);
+        Assert.Equal(1, backend.StopCaptureCalls);
+    }
+
     // ── Bug 3: Start-vs-dispose mutual exclusion & shared DisposeTask ──
 
     [Fact]
