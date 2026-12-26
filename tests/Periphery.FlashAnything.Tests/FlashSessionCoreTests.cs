@@ -68,7 +68,7 @@ public class FlashSessionCoreTests
         Assert.IsType<AutoflashSessionDecision.Enqueue>(enq);
         (s, var begin) = FlashSessionCore.TryBeginFlash(s, id, armGen);
         Assert.Equal(FlashBeginDecision.Started, begin);
-        Assert.Contains(id, s.FlashingNow);
+        Assert.True(s.FlashingNow.ContainsKey(id));
         Assert.DoesNotContain(id, s.QueuedAutoflash);
 
         // Removed arrives mid-flash (typical when LeaveAfterFlash jumps to the app).
@@ -86,7 +86,7 @@ public class FlashSessionCoreTests
         (s, var ended) = FlashSessionCore.EndFlash(s, id, armGen);
         Assert.True(ended.ReopenedForRepeat);
         Assert.True(ended.RecordAutoflashOutcome);
-        Assert.DoesNotContain(id, s.FlashingNow);
+        Assert.False(s.FlashingNow.ContainsKey(id));
         Assert.DoesNotContain(id, s.ReopenWhenFlashed);
         Assert.DoesNotContain(id, s.FlashedThisSession);
 
@@ -106,7 +106,7 @@ public class FlashSessionCoreTests
         (s, var enq) = FlashSessionCore.DecideAutoflash(s, target);
         Assert.IsType<AutoflashSessionDecision.Enqueue>(enq);
         Assert.Contains(id, s.QueuedAutoflash);
-        Assert.DoesNotContain(id, s.FlashingNow);
+        Assert.False(s.FlashingNow.ContainsKey(id));
 
         // Removed lands in the queue window before the worker starts flashing.
         (s, var repeat) = FlashSessionCore.ReopenOrDeferRepeat(s, id);
@@ -128,7 +128,7 @@ public class FlashSessionCoreTests
         (s, var begin) = FlashSessionCore.TryBeginFlash(s, id, armGen);
         Assert.Equal(FlashBeginDecision.Started, begin);
         Assert.DoesNotContain(id, s.QueuedAutoflash);
-        Assert.Contains(id, s.FlashingNow);
+        Assert.True(s.FlashingNow.ContainsKey(id));
         Assert.Contains(id, s.ReopenWhenFlashed);
 
         // Still skipped while flashing.
@@ -261,13 +261,13 @@ public class FlashSessionCoreTests
         // Even if a gen1 flash was already running during re-arm, EndFlash must not record into gen2.
         var sWithRunning = s with
         {
-            FlashingNow = s.FlashingNow.Add(id),
+            FlashingNow = s.FlashingNow.Add(id, gen1),
             ReopenWhenFlashed = s.ReopenWhenFlashed.Add(id),
         };
         var (sEnded, ended) = FlashSessionCore.EndFlash(sWithRunning, id, gen1);
         Assert.False(ended.RecordAutoflashOutcome);
         Assert.False(ended.ReopenedForRepeat);
-        Assert.DoesNotContain(id, sEnded.FlashingNow);
+        Assert.False(sEnded.FlashingNow.ContainsKey(id));
         Assert.Contains(id, sEnded.FlashedThisSession);
         Assert.Contains(id, sEnded.ReopenWhenFlashed);
     }
@@ -304,20 +304,50 @@ public class FlashSessionCoreTests
         (s, var manualDup) = FlashSessionCore.TryBeginFlash(s, id);
         Assert.Equal(FlashBeginDecision.AlreadyFlashing, manualDup);
 
-        // Queued autoflash is rejected and releases its dedupe and deferred-reopen marks so the
-        // target is not permanently suppressed once the active flash finishes.
+        // Queued autoflash is rejected and dequeued; because the manual flash started in the same
+        // arm generation, FlashedThisSession and ReopenWhenFlashed are preserved for EndFlash.
         (s, var autoDup) = FlashSessionCore.TryBeginFlash(s, id, gen);
         Assert.Equal(FlashBeginDecision.AlreadyFlashing, autoDup);
         Assert.DoesNotContain(id, s.QueuedAutoflash);
-        Assert.DoesNotContain(id, s.FlashedThisSession);
-        Assert.DoesNotContain(id, s.ReopenWhenFlashed);
+        Assert.Contains(id, s.FlashedThisSession);
+        Assert.Contains(id, s.ReopenWhenFlashed);
 
-        // Active manual flash finishes cleanly.
+        // Active manual flash finishes and honors the deferred reopen.
+        (s, var ended) = FlashSessionCore.EndFlash(s, id);
+        Assert.True(ended.ReopenedForRepeat);
+        Assert.False(ended.RecordAutoflashOutcome);
+        Assert.False(s.FlashingNow.ContainsKey(id));
+        Assert.DoesNotContain(id, s.FlashedThisSession);
+    }
+
+    [Fact]
+    public void TryBeginFlash_same_session_manual_flash_preserves_dedupe_when_repeat_disabled()
+    {
+        var id = new DeviceId("USB-CP210X-COM7");
+        var target = ProbeTarget(id);
+        var (s, gen) = FlashSessionCore.Arm(FlashSessionState.Initial, ProbeConfig(RepeatMode.None));
+
+        // Same-session manual flash starts while armed.
+        (s, var manualBegin) = FlashSessionCore.TryBeginFlash(s, id);
+        Assert.Equal(FlashBeginDecision.Started, manualBegin);
+        Assert.Equal(gen, s.FlashingNow[id]);
+
+        // Autoflash queues id and hits AlreadyFlashing against the same-session manual flash.
+        (s, var enq) = FlashSessionCore.DecideAutoflash(s, target);
+        Assert.IsType<AutoflashSessionDecision.Enqueue>(enq);
+        (s, var autoDup) = FlashSessionCore.TryBeginFlash(s, id, gen);
+        Assert.Equal(FlashBeginDecision.AlreadyFlashing, autoDup);
+        Assert.DoesNotContain(id, s.QueuedAutoflash);
+        Assert.Contains(id, s.FlashedThisSession);
+
+        // Manual flash finishes; reboot/re-detection must not re-flash when repeat is disabled.
         (s, var ended) = FlashSessionCore.EndFlash(s, id);
         Assert.False(ended.ReopenedForRepeat);
-        Assert.False(ended.RecordAutoflashOutcome);
-        Assert.DoesNotContain(id, s.FlashingNow);
-        Assert.DoesNotContain(id, s.FlashedThisSession);
+        Assert.False(s.FlashingNow.ContainsKey(id));
+        Assert.Contains(id, s.FlashedThisSession);
+
+        (_, var afterReboot) = FlashSessionCore.DecideAutoflash(s, target);
+        Assert.IsType<AutoflashSessionDecision.Skip>(afterReboot);
     }
 
     [Fact]

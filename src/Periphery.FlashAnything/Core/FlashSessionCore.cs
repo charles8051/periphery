@@ -35,8 +35,8 @@ internal sealed record FlashSessionState
     /// </summary>
     public ImmutableHashSet<DeviceId> QueuedAutoflash { get; init; } = ImmutableHashSet<DeviceId>.Empty;
 
-    /// <summary>Ids currently executing a manual or automatic flash.</summary>
-    public ImmutableHashSet<DeviceId> FlashingNow { get; init; } = ImmutableHashSet<DeviceId>.Empty;
+    /// <summary>Ids currently executing a manual or automatic flash, mapped to the <see cref="ArmGeneration"/> in which each started.</summary>
+    public ImmutableDictionary<DeviceId, int> FlashingNow { get; init; } = ImmutableDictionary<DeviceId, int>.Empty;
 
     /// <summary>
     /// Ids that received <see cref="ProbeRowAction.Removed"/> while queued or flashing under
@@ -297,7 +297,7 @@ internal static class FlashSessionCore
         if (state.Armed is not { Repeat: RepeatMode.Silence })
             return (state, new RepeatReopenResult(Reopened: false, Deferred: false));
 
-        if (state.FlashingNow.Contains(id) || state.QueuedAutoflash.Contains(id))
+        if (state.FlashingNow.ContainsKey(id) || state.QueuedAutoflash.Contains(id))
             return (state with { ReopenWhenFlashed = state.ReopenWhenFlashed.Add(id) },
                 new RepeatReopenResult(Reopened: false, Deferred: true));
 
@@ -399,34 +399,41 @@ internal static class FlashSessionCore
                 return (state, FlashBeginDecision.Stale);
 
             var withoutQueued = state with { QueuedAutoflash = state.QueuedAutoflash.Remove(id) };
-            if (withoutQueued.FlashingNow.Contains(id))
+            if (withoutQueued.FlashingNow.TryGetValue(id, out int activeGen))
             {
-                // An active flash (manual, or carried over from a previous arm session) already
-                // holds this device. Clear this session's dedupe and deferred-reopen marks so the
-                // target is not permanently suppressed once the active flash finishes (a stale
-                // session's EndFlash will not reopen the new session).
-                var released = withoutQueued with
+                // Only release this session's dedupe and deferred-reopen marks when the active flash
+                // started in a prior session (whose stale EndFlash will not reopen this session).
+                // When the active flash started in the same arm generation (e.g., a same-session
+                // manual flash), preserve FlashedThisSession so a reboot does not re-flash when
+                // repeat is disabled, and preserve ReopenWhenFlashed for the active flash's EndFlash.
+                if (activeGen != state.ArmGeneration)
                 {
-                    FlashedThisSession = withoutQueued.FlashedThisSession.Remove(id),
-                    ReopenWhenFlashed = withoutQueued.ReopenWhenFlashed.Remove(id),
-                };
-                return (released, FlashBeginDecision.AlreadyFlashing);
+                    var released = withoutQueued with
+                    {
+                        FlashedThisSession = withoutQueued.FlashedThisSession.Remove(id),
+                        ReopenWhenFlashed = withoutQueued.ReopenWhenFlashed.Remove(id),
+                    };
+                    return (released, FlashBeginDecision.AlreadyFlashing);
+                }
+
+                return (withoutQueued, FlashBeginDecision.AlreadyFlashing);
             }
 
-            return (withoutQueued with { FlashingNow = withoutQueued.FlashingNow.Add(id) },
+            return (withoutQueued with { FlashingNow = withoutQueued.FlashingNow.Add(id, gen) },
                 FlashBeginDecision.Started);
         }
 
-        if (state.FlashingNow.Contains(id))
+        if (state.FlashingNow.ContainsKey(id))
             return (state, FlashBeginDecision.AlreadyFlashing);
 
-        return (state with { FlashingNow = state.FlashingNow.Add(id) }, FlashBeginDecision.Started);
+        return (state with { FlashingNow = state.FlashingNow.Add(id, state.ArmGeneration) },
+            FlashBeginDecision.Started);
     }
 
     private static (FlashSessionState State, bool ReopenedForRepeat) ConsumeDeferredReopenIfIdle(
         FlashSessionState state, DeviceId id)
     {
-        if (state.FlashingNow.Contains(id) || !state.ReopenWhenFlashed.Contains(id))
+        if (state.FlashingNow.ContainsKey(id) || !state.ReopenWhenFlashed.Contains(id))
             return (state, false);
 
         var next = state with { ReopenWhenFlashed = state.ReopenWhenFlashed.Remove(id) };
@@ -476,7 +483,7 @@ internal static class FlashSessionCore
     public static bool ShouldRetainDuringRemoval(FlashSessionState state, DeviceId id)
     {
         ArgumentNullException.ThrowIfNull(state);
-        return state.FlashingNow.Contains(id);
+        return state.FlashingNow.ContainsKey(id);
     }
 
     /// <summary>Claims a bootloader filter for an in-flight app-mode flash.</summary>
