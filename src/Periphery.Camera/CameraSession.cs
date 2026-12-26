@@ -86,10 +86,11 @@ public sealed partial class CameraSession : IAsyncDisposable
     private CancellationTokenSource? _producerCts;
     private Exception? _captureFault;
     private int _captureMode; // 0=Idle, 1=Streaming, 2=Pull
+    private long _captureGeneration;
 
     /// <summary>
     /// Serialises the producer lifecycle. Producer <em>start</em>
-    /// (<see cref="StartProducerAsync"/>) and producer <em>stop</em>
+    /// (<see cref="StartCaptureInternalAsync"/>) and producer <em>stop</em>
     /// (<see cref="StopProducerAsync"/>) both run under this lock, so they are
     /// mutually exclusive: a stop can never null the producer fields
     /// (<see cref="_producerCts"/>, <see cref="_channel"/>) while a start is
@@ -101,11 +102,14 @@ public sealed partial class CameraSession : IAsyncDisposable
     /// Never disposed — see <see cref="DisposeAsync"/>.
     /// </summary>
     private readonly SemaphoreSlim _stopLock = new(1, 1);
+    private readonly object _disposeLock = new();
+    private Task? _disposeTask;
 
     private long _framesProduced;
     private long _producerStalls;
     private long _producerStallTicks;
-    private TimeSpan? _lastTimestamp;
+    private int _hasLastTimestamp;
+    private long _lastTimestampTicks;
     private bool _disposed;
 
     internal CameraSession(
@@ -142,7 +146,7 @@ public sealed partial class CameraSession : IAsyncDisposable
         Volatile.Read(ref _framesProduced),
         _pool.FramesDropped,
         _pool.OutstandingLeases,
-        _lastTimestamp,
+        ReadLastTimestamp(),
         Volatile.Read(ref _producerStalls),
         TimeSpan.FromTicks(Volatile.Read(ref _producerStallTicks)));
 
@@ -217,19 +221,15 @@ public sealed partial class CameraSession : IAsyncDisposable
         CameraCaptureOptions? options = null,
         [EnumeratorCancellation] CancellationToken ct = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        ClaimMode(1);
+        // StartCaptureInternalAsync claims mode 1, guards backend start and
+        // producer creation under _stopLock, rolls back on failure or racing
+        // dispose, and returns the channel local so a concurrent stop can never
+        // null it out from under the read loop.
+        var (channel, generation) = await StartCaptureInternalAsync(mode: 1, backendCt: ct, producerCt: ct)
+            .ConfigureAwait(false);
 
         var effectiveOptions = options ?? new CameraCaptureOptions();
         var frameTimeout = effectiveOptions.EffectiveFrameTimeout;
-
-        await _backend.StartCaptureAsync(ct).ConfigureAwait(false);
-
-        // StartProducerAsync wires up the producer under _stopLock and hands
-        // back the channel it created, so the read loop below operates on a
-        // local that a concurrent StopProducerAsync can never null out from
-        // under it (the former start-vs-dispose NRE).
-        var channel = await StartProducerAsync(ct).ConfigureAwait(false);
 
         try
         {
@@ -262,8 +262,7 @@ public sealed partial class CameraSession : IAsyncDisposable
         }
         finally
         {
-            await StopProducerAsync().ConfigureAwait(false);
-            ReleaseMode();
+            await StopProducerAsync(expectedMode: 1, expectedGeneration: generation).ConfigureAwait(false);
         }
     }
 
@@ -347,18 +346,15 @@ public sealed partial class CameraSession : IAsyncDisposable
         CameraCaptureOptions? options = null,
         CancellationToken ct = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        ClaimMode(2);
-
-        await _backend.StartCaptureAsync(ct).ConfigureAwait(false);
-        await StartProducerAsync().ConfigureAwait(false);
+        await StartCaptureInternalAsync(mode: 2, backendCt: ct, producerCt: default)
+            .ConfigureAwait(false);
     }
 
     public async Task<LeasedCameraFrame> ReadFrameAsync(
         CameraCaptureOptions? options = null,
         CancellationToken ct = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
         if (Volatile.Read(ref _captureMode) != 2)
             throw new InvalidOperationException("Capture is not active. Call StartCaptureAsync first.");
 
@@ -369,7 +365,7 @@ public sealed partial class CameraSession : IAsyncDisposable
         // protects the read loop from a concurrent StopProducerAsync nulling
         // _channel mid-iteration). The producer's channel completion still
         // surfaces through the captured reference.
-        var channel = _channel
+        var channel = Volatile.Read(ref _channel)
             ?? throw new InvalidOperationException("Capture has ended.");
 
         while (true)
@@ -392,45 +388,64 @@ public sealed partial class CameraSession : IAsyncDisposable
 
     public async Task StopCaptureAsync(CancellationToken ct = default)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-        if (Volatile.Read(ref _captureMode) == 0) return;
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+        int mode = Volatile.Read(ref _captureMode);
+        if (mode == 0) return;
+        if (mode != 2)
+            throw new InvalidOperationException(
+                "Cannot call StopCaptureAsync while a CaptureAsync stream is active. Cancel the CaptureAsync enumeration instead.");
 
-        await StopProducerAsync().ConfigureAwait(false);
-        ReleaseMode();
+        long generation = Volatile.Read(ref _captureGeneration);
+        await StopProducerAsync(expectedMode: 2, expectedGeneration: generation).ConfigureAwait(false);
     }
+
+    internal long CaptureGeneration => Volatile.Read(ref _captureGeneration);
 
     // ── Producer loop ──────────────────────────────────────────────────
 
     /// <summary>
-    /// Creates the channel + producer task for a capture, publishes them to the
-    /// producer fields, and returns the freshly-created channel so callers hold
-    /// it as a local rather than re-reading <see cref="_channel"/> (which a
+    /// Claims <paramref name="mode"/>, starts the backend and producer under
+    /// <see cref="_stopLock"/>, and returns the freshly-created channel so callers
+    /// hold it as a local rather than re-reading <see cref="_channel"/> (which a
     /// concurrent <see cref="StopProducerAsync"/> may already have nulled).
     /// </summary>
     /// <remarks>
-    /// Runs under <see cref="_stopLock"/> — the same lock
-    /// <see cref="StopProducerAsync"/> takes — so producer start and producer
-    /// stop are mutually exclusive. This makes the start-vs-dispose race
-    /// structurally impossible: previously a <see cref="DisposeAsync"/>-driven
-    /// stop could <see cref="Interlocked"/>.Exchange the producer fields to null
-    /// <em>between</em> these writes and the caller's read, NRE-ing the capture
-    /// on a half-nulled <see cref="_channel"/> / <see cref="_producerCts"/>. We
-    /// also re-check <see cref="_disposed"/> under the lock so a dispose that won
-    /// the race aborts the start cleanly with <see cref="ObjectDisposedException"/>
-    /// instead of wiring up a producer it will never tear down.
+    /// Holding <see cref="_stopLock"/> across the disposed check, backend start,
+    /// and producer publication serialises capture start against both
+    /// <see cref="StopProducerAsync"/> and <see cref="DisposeAsync"/>: dispose can
+    /// never tear down the backend while <c>StartCaptureAsync</c> is in flight,
+    /// and a dispose that arrives during start is caught by the re-check before
+    /// the producer is created. Any failure rolls back by stopping the backend (if
+    /// it had started) and releasing <paramref name="mode"/> so the session never
+    /// wedges with <see cref="IsCapturing"/> stuck true.
     /// </remarks>
-    private async Task<Channel<LeasedCameraFrame>> StartProducerAsync(CancellationToken externalCt = default)
+    private async Task<(Channel<LeasedCameraFrame> Channel, long Generation)> StartCaptureInternalAsync(
+        int mode, CancellationToken backendCt, CancellationToken producerCt)
     {
-        await _stopLock.WaitAsync().ConfigureAwait(false);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+        ClaimMode(mode);
+
+        bool stopLockHeld = false;
+        bool backendStarted = false;
+        bool published = false;
+        CancellationTokenSource? cts = null;
         try
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            await _stopLock.WaitAsync().ConfigureAwait(false);
+            stopLockHeld = true;
+
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+
+            await _backend.StartCaptureAsync(backendCt).ConfigureAwait(false);
+            backendStarted = true;
+
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
 
             // Hold the freshly-created instances as locals: the producer task
             // and the calling read loop operate on these, never on the
             // (concurrently-nullable) fields, once we leave the lock.
-            var cts = externalCt.CanBeCanceled
-                ? CancellationTokenSource.CreateLinkedTokenSource(externalCt)
+            cts = producerCt.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(producerCt)
                 : new CancellationTokenSource();
 
             // FullMode is the policy (ADR-0082 D3). itemDropped is what makes
@@ -448,25 +463,46 @@ public sealed partial class CameraSession : IAsyncDisposable
                 },
                 itemDropped: OnFrameEvicted);
 
-            _producerCts = cts;
-            _channel = channel;
-            _captureFault = null;
+            // Clear any prior capture fault and advance the generation BEFORE
+            // starting the producer thread. Otherwise a fast producer that
+            // faults immediately on its first read can write _captureFault
+            // before this method resets it to null, silently dropping the fault.
+            Volatile.Write(ref _captureFault, null);
+            long generation = Interlocked.Increment(ref _captureGeneration);
+
             // LongRunning gives the producer its own dedicated thread instead
             // of a thread-pool slot. Critical for backends like MF whose source
             // reader is single-threaded — every call to ReadRawFrameAsync runs
             // synchronously on the producer thread, so they all happen on the
             // same OS thread.
-            _producerTask = Task.Factory.StartNew(
+            var producerTask = Task.Factory.StartNew(
                 () => ProducerLoopAsync(channel, cts.Token),
                 cts.Token,
                 TaskCreationOptions.LongRunning,
                 TaskScheduler.Default).Unwrap();
 
-            return channel;
+            _producerCts = cts;
+            _channel = channel;
+            _producerTask = producerTask;
+            published = true;
+
+            return (channel, generation);
+        }
+        catch
+        {
+            if (!published)
+                cts?.Dispose();
+
+            if (backendStarted && !published)
+                await StopBackendBoundedAsync().ConfigureAwait(false);
+
+            ReleaseModeIf(mode);
+            throw;
         }
         finally
         {
-            _stopLock.Release();
+            if (stopLockHeld)
+                _stopLock.Release();
         }
     }
 
@@ -610,12 +646,13 @@ public sealed partial class CameraSession : IAsyncDisposable
 
         if (Options.ExhaustionPolicy is BufferExhaustionPolicy.StallProducer)
         {
-            await StallAsync(_pool.WaitForReturnAsync(ct)).ConfigureAwait(false);
-
-            // The pool signals returns rather than free buffers, so one wait
-            // does not promise one buffer. A second null is a real drop.
-            frame = _pool.TryDeliver(in raw);
-            if (frame is not null) return frame;
+            while (true)
+            {
+                ct.ThrowIfCancellationRequested();
+                await StallAsync(_pool.WaitForReturnAsync(ct)).ConfigureAwait(false);
+                frame = _pool.TryDeliver(in raw);
+                if (frame is not null) return frame;
+            }
         }
 
         CountDrop();
@@ -705,19 +742,23 @@ public sealed partial class CameraSession : IAsyncDisposable
             LogFrameDropped(_logger, dropped, Options.ExhaustionPolicy, _pool.OutstandingLeases);
     }
 
-    private async Task StopProducerAsync()
+    internal async Task StopProducerAsync(int? expectedMode = null, long? expectedGeneration = null)
     {
         // _stopLock serialises this method against (a) the other stop callers —
         // CaptureAsync's finally (producer-driven), DisposeAsync and
-        // StopCaptureAsync (caller-driven) — and (b) producer *start* in
-        // StartProducerAsync. Serialising against start is what makes the
+        // StopCaptureAsync (caller-driven) — and (b) capture start in
+        // StartCaptureInternalAsync. Serialising against start is what makes the
         // Interlocked.Exchange-to-null below safe: a start can never be half-way
-        // through publishing the producer fields while we null them. Among the
-        // stop callers, the first through Exchanges the live references and tears
-        // them down; the rest see nulls and skip (idempotent, crash-free).
+        // through publishing the producer fields while we null them, and a
+        // dispose can never tear down the backend while start is in flight.
         await _stopLock.WaitAsync().ConfigureAwait(false);
         try
         {
+            if (expectedMode is int mode && Volatile.Read(ref _captureMode) != mode)
+                return;
+            if (expectedGeneration is long gen && Volatile.Read(ref _captureGeneration) != gen)
+                return;
+
             // Atomic claim under the lock: take ownership of each producer
             // field by exchanging it to null. The first caller through walks
             // away with the live references; subsequent callers see nulls and
@@ -750,11 +791,7 @@ public sealed partial class CameraSession : IAsyncDisposable
                 // is abandoned observably: counted, logged, and registered so a
                 // reopen of this device fails fast instead of contending with
                 // the thread still inside Flush (issue #123).
-                string deviceId = Device.DeviceInfo.Id;
-                await BoundedTeardown.RunOrAbandonAsync(
-                        _backend.StopCaptureAsync, BoundedTeardown.StopCaptureBudget,
-                        deviceId, BoundedTeardown.Steps.StopCapture, _logger, _timeProvider)
-                    .ConfigureAwait(false);
+                await StopBackendBoundedAsync().ConfigureAwait(false);
 
                 if (producerTask is not null)
                 {
@@ -769,7 +806,7 @@ public sealed partial class CameraSession : IAsyncDisposable
                     // backend's reader, so it counts against a reopen too.
                     bool producerExited = await BoundedTeardown.AwaitOrAbandonAsync(
                             producerTask, BoundedTeardown.ProducerExitBudget,
-                            deviceId, BoundedTeardown.Steps.ProducerExit, _logger, _timeProvider)
+                            Device.DeviceInfo.Id, BoundedTeardown.Steps.ProducerExit, _logger, _timeProvider)
                         .ConfigureAwait(false);
 
                     if (producerExited)
@@ -794,12 +831,22 @@ public sealed partial class CameraSession : IAsyncDisposable
                 while (channel.Reader.TryRead(out var frame))
                     frame.Dispose();
             }
+
+            if (expectedMode is int expected)
+                ReleaseModeIf(expected);
+            else
+                ReleaseMode();
         }
         finally
         {
             _stopLock.Release();
         }
     }
+
+    private Task StopBackendBoundedAsync() =>
+        BoundedTeardown.RunOrAbandonAsync(
+            _backend.StopCaptureAsync, BoundedTeardown.StopCaptureBudget,
+            Device.DeviceInfo.Id, BoundedTeardown.Steps.StopCapture, _logger, _timeProvider);
 
     // ── Helpers ─────────────────────────────────────────────────────────
 
@@ -809,7 +856,8 @@ public sealed partial class CameraSession : IAsyncDisposable
         // periodic-status cadence — see logging-and-diagnostics.md §7.
         var produced = Interlocked.Increment(ref _framesProduced);
         CameraDiagnostics.FramesProduced.Add(1);
-        _lastTimestamp = timestamp;
+        Interlocked.Exchange(ref _lastTimestampTicks, timestamp.Ticks);
+        Volatile.Write(ref _hasLastTimestamp, 1);
 
         // Bounded item rate (camera fps), so count-gating is appropriate.
         if (produced % 100 == 0)
@@ -817,6 +865,11 @@ public sealed partial class CameraSession : IAsyncDisposable
             LogPeriodicStatus(_logger, produced, _pool.FramesDropped, _pool.OutstandingLeases);
         }
     }
+
+    private TimeSpan? ReadLastTimestamp() =>
+        Volatile.Read(ref _hasLastTimestamp) != 0
+            ? TimeSpan.FromTicks(Interlocked.Read(ref _lastTimestampTicks))
+            : null;
 
     private void ClaimMode(int mode)
     {
@@ -827,6 +880,9 @@ public sealed partial class CameraSession : IAsyncDisposable
 
     private void ReleaseMode() => Volatile.Write(ref _captureMode, 0);
 
+    private void ReleaseModeIf(int expectedMode) =>
+        Interlocked.CompareExchange(ref _captureMode, 0, expectedMode);
+
     // Pool seed size. Routes through the one pure source of truth so the per-format
     // cost can never drift from the backends/pool again (review findings 2.1 + 6.3).
     private static int EstimateFrameSize(CameraFormat format) =>
@@ -834,24 +890,33 @@ public sealed partial class CameraSession : IAsyncDisposable
 
     // ── Disposal ───────────────────────────────────────────────────────
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        if (_disposed) return;
-        _disposed = true;
-
-        if (IsCapturing)
+        lock (_disposeLock)
         {
-            await StopProducerAsync().ConfigureAwait(false);
-            ReleaseMode();
+            if (_disposeTask is null)
+            {
+                Volatile.Write(ref _disposed, true);
+                _disposeTask = DisposeCoreAsync();
+            }
+            return new ValueTask(_disposeTask);
         }
+    }
+
+    private async Task DisposeCoreAsync()
+    {
+        // Always enter StopProducerAsync (do not gate on IsCapturing) so we
+        // acquire _stopLock and wait for any in-flight start to observe
+        // _disposed and roll back before we dispose the device/backend.
+        await StopProducerAsync().ConfigureAwait(false);
 
         Device.OnSessionDisposed();
 
         if (_ownsDevice)
             await Device.DisposeAsync().ConfigureAwait(false);
 
-        // _stopLock is intentionally NOT disposed. Producer start
-        // (StartProducerAsync) and the stop paths both wait on it, and a
+        // _stopLock is intentionally NOT disposed. Capture start
+        // (StartCaptureInternalAsync) and the stop paths both wait on it, and a
         // producer-driven StopProducerAsync (CaptureAsync's finally) can still be
         // racing toward WaitAsync() at this instant — the `_disposed` flag does
         // not guard that wait, and a check-then-dispose would only narrow the

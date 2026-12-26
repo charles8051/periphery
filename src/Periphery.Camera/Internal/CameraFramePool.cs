@@ -17,7 +17,8 @@ namespace Periphery.Camera.Internal;
 internal sealed class CameraFramePool
 {
     private readonly ConcurrentQueue<byte[]> _available = new();
-    private readonly SemaphoreSlim _returnSignal = new(0, int.MaxValue);
+    private readonly object _waitLock = new();
+    private TaskCompletionSource? _returnWaiter;
     private int _outstandingLeases;
     private long _framesDropped;
     private long _bulkCopies;
@@ -103,19 +104,44 @@ internal sealed class CameraFramePool
     /// <see cref="BufferExhaustionPolicy.StallProducer"/>.
     /// </summary>
     /// <remarks>
-    /// The signal counts returns, not free buffers, so a wait can be satisfied
-    /// by a return whose buffer another caller has already taken. The caller
-    /// must re-try <see cref="TryDeliver"/> and handle a second null rather than
-    /// assume a buffer is waiting.
+    /// Uses a coalesced waiter signal checked against <see cref="_available"/>
+    /// under <see cref="_waitLock"/> so returns when nobody is waiting never
+    /// accumulate stale permits, and returns that happen concurrently with a
+    /// caller entering the wait cannot be lost. A return still only guarantees
+    /// that a buffer became available, not that this caller wins the dequeue,
+    /// so callers loop with <see cref="TryDeliver"/>.
     /// </remarks>
-    internal Task WaitForReturnAsync(CancellationToken ct) => _returnSignal.WaitAsync(ct);
+    internal Task WaitForReturnAsync(CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested)
+            return Task.FromCanceled(ct);
+
+        TaskCompletionSource waiter;
+        lock (_waitLock)
+        {
+            if (!_available.IsEmpty)
+                return Task.CompletedTask;
+
+            waiter = _returnWaiter ??= new TaskCompletionSource(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+        }
+
+        return ct.CanBeCanceled ? waiter.Task.WaitAsync(ct) : waiter.Task;
+    }
 
     internal void Return(byte[] buffer)
     {
         Interlocked.Decrement(ref _outstandingLeases);
         CameraDiagnostics.OutstandingLeases.Add(-1);
         _available.Enqueue(buffer);
-        _returnSignal.Release();
+
+        TaskCompletionSource? waiter;
+        lock (_waitLock)
+        {
+            waiter = _returnWaiter;
+            _returnWaiter = null;
+        }
+        waiter?.TrySetResult();
     }
 
     internal void Seed(int frameSize, int bufferCount)
