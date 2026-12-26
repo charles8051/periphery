@@ -13,6 +13,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Periphery.Bootloader;
 using Periphery.Firmware;
+using Periphery.FlashAnything.Core;
 
 namespace Periphery.FlashAnything;
 
@@ -62,10 +63,8 @@ public sealed class FlashAnythingService : IAsyncDisposable
     // site the way a per-collection StringComparer.OrdinalIgnoreCase argument can — which is exactly
     // how AutoflashPolicy.Decide's already-flashed set came to depend on caller discipline.
     private readonly Dictionary<DeviceId, DeviceInfo> _devices = new();
-    private readonly HashSet<DeviceId> _flashingNow = new();    // targets mid-flash: not removed even if their device drops (an app-mode device disappears by design while it reboots)
-    private readonly HashSet<DeviceId> _reopenWhenFlashed = new();  // rows that went quiet mid-flash and may repeat once it finishes
-    private readonly List<DeviceFilter> _claimedFilters = new(); // bootloaders an in-flight app-mode flash owns: the orchestration drives them, so they are suppressed from separate detection / autoflash
-    private readonly object _gate = new();     // guards _devices, _flashedThisSession, _flashingNow, _claimedFilters, _payload, _rawContent, and the State swap
+    private FlashSessionState _session = FlashSessionState.Initial; // pure coordination state, guarded by _gate
+    private readonly object _gate = new();     // guards _devices, _session, _payload, _rawContent, _probeLoops, _probeGates, _familyGates, and the _state swap
     private readonly object _emitGate = new();  // serializes Emit (fold + notify) for in-order delivery; lock order is always _emitGate -> _gate
     private readonly SemaphoreSlim _startGate = new(1, 1);
     private bool _started;
@@ -80,6 +79,8 @@ public sealed class FlashAnythingService : IAsyncDisposable
     // DEC-005 ("one device at a time") and the autoflash spec's Safety rule 4. Serial-bearing families
     // (STM32 DFU / BySerial) keep flashing concurrently. Instance-scoped shell state (not static, not
     // an env var), created on demand and shared by every app-mode flash of that family; guarded by _gate.
+    // Never disposed: SemaphoreSlim allocates no OS handle unless AvailableWaitHandle is read, and
+    // keeping gates alive prevents ObjectDisposedException for active or racing waiters.
     private readonly Dictionary<string, SemaphoreSlim> _familyGates = new(StringComparer.Ordinal);
 
     /// <summary>Default cap on how many boards flash at once. Bounded by USB power/bandwidth on a shared hub, not CPU.</summary>
@@ -95,32 +96,29 @@ public sealed class FlashAnythingService : IAsyncDisposable
     public int MaxFlashConcurrency => _maxFlashConcurrency;
 
     // Autoflash: a multi-reader queue drains to a bounded pool of flash workers (up to
-    // _maxFlashConcurrency boards flash at once). _flashedThisSession dedupes within an armed session
-    // (the armed config itself lives in State.Autoflash); a device is enqueued at most once (test-and-
-    // marked under _gate before the write), so no two workers ever flash the same device.
-    private readonly Channel<(DeviceId Id, string? Label)> _autoflashQueue =
-        Channel.CreateUnbounded<(DeviceId Id, string? Label)>(new() { SingleReader = false, SingleWriter = false });
-    private readonly HashSet<DeviceId> _flashedThisSession = new();
+    // _maxFlashConcurrency boards flash at once). Coordination state (arm generation, dedupe, queued
+    // vs flashing sets, repeat deferral) lives in FlashSessionCore; each queue item carries the
+    // ArmGeneration that produced it so stale items from a prior session are rejected cleanly.
+    private readonly Channel<(DeviceId Id, string? Label, int ArmGeneration)> _autoflashQueue =
+        Channel.CreateUnbounded<(DeviceId Id, string? Label, int ArmGeneration)>(new() { SingleReader = false, SingleWriter = false });
     private readonly CancellationTokenSource _cts = new();
 
-    // One probe loop per bound bridge, alive only while armed on a probe family. Guarded by _gate.
-    private readonly Dictionary<BridgeIdentity, ProbeSession> _probeLoops = new();
+    // Active shell handles for probe loops started since the last StopProbeLoopsAsync. Guarded by _gate.
+    // Ownership of bridge bindings and probe generations lives in FlashSessionCore; only StopProbeLoopsAsync
+    // cancels, awaits, and disposes these handles' CancellationTokenSources.
+    private readonly List<ProbeLoopHandle> _probeLoops = new();
 
     // One gate per bound bridge: a serial port is an exclusive open, so a probe cycle and a flash
     // on the same fixture must not overlap (ADR-0062 section 1). Guarded by _gate.
-    private readonly Dictionary<BridgeIdentity, SemaphoreSlim> _probeGates = new(); 
+    // Never disposed: SemaphoreSlim allocates no OS handle unless AvailableWaitHandle is read, and
+    // keeping gates alive prevents ObjectDisposedException when a flash awaits/releases across loop teardown.
+    private readonly Dictionary<BridgeIdentity, SemaphoreSlim> _probeGates = new();
 
-    // Bumped every time loops are started or stopped. A probe already inside OpenAsync when the
-    // operator disarms will still finish and call back; cancellation cannot prevent that. The
-    // generation is what lets a stale callback be recognised and dropped, rather than being
-    // attributed to whatever session happens to be armed by the time it lands.
-    private int _probeGeneration;
-
-    /// <summary>A running probe loop and the token that stops it.</summary>
-    private sealed record ProbeSession(Task Task, CancellationTokenSource Cts, int Generation)
+    /// <summary>Shell lifetime handle for one running probe loop.</summary>
+    private sealed class ProbeLoopHandle(CancellationTokenSource cts)
     {
-        /// <summary>The last device the bridge resolved to, so a removal or fault can still name it.</summary>
-        public DeviceId? LastDevice { get; set; }
+        public CancellationTokenSource Cts { get; } = cts;
+        public Task Task { get; set; } = Task.CompletedTask;
     }
 
     /// <summary>Interval between probes on a live row. Overridable for tests.</summary>
@@ -207,8 +205,16 @@ public sealed class FlashAnythingService : IAsyncDisposable
             .Distinct()
             .ToList();
 
+    private volatile AppState _state = AppState.Empty;
+
     /// <summary>The latest folded state.</summary>
-    public AppState State { get; private set; } = AppState.Empty;
+    public AppState State => _state;
+
+    /// <summary>How many autoflash workers drain the queue.</summary>
+    internal int AutoflashWorkerCount => _autoflashWorkers.Length;
+
+    /// <summary>How many bound bridge probe loops are currently active.</summary>
+    internal int ProbeLoopCount { get { lock (_gate) return _session.BoundBridges.Count; } }
 
     /// <summary>Raised after each event is folded — front-ends re-render on this.</summary>
     public event Action<AppState>? StateChanged;
@@ -223,7 +229,42 @@ public sealed class FlashAnythingService : IAsyncDisposable
         lock (_emitGate)
         {
             AppState next;
-            lock (_gate) { State = AppReducer.Reduce(State, e); next = State; }
+            lock (_gate) { next = AppReducer.Reduce(_state, e); _state = next; }
+            StateChanged?.Invoke(next);
+        }
+    }
+
+    /// <summary>Atomically updates <see cref="_session"/> and folds <paramref name="e"/> into <see cref="State"/>.</summary>
+    private TResult EmitWithSession<TResult>(AppEvent e, Func<FlashSessionState, (FlashSessionState State, TResult Result)> updateSession)
+    {
+        lock (_emitGate)
+        {
+            AppState next;
+            TResult result;
+            lock (_gate)
+            {
+                (_session, result) = updateSession(_session);
+                next = AppReducer.Reduce(_state, e);
+                _state = next;
+            }
+            StateChanged?.Invoke(next);
+            return result;
+        }
+    }
+
+    /// <summary>Folds and notifies <paramref name="e"/> only when <paramref name="armGeneration"/> is still the active armed session.</summary>
+    private void EmitIfCurrentArm(int armGeneration, AppEvent e)
+    {
+        lock (_emitGate)
+        {
+            AppState next;
+            lock (_gate)
+            {
+                if (!FlashSessionCore.CanRecordAutoflashOutcome(_session, armGeneration))
+                    return;
+                next = AppReducer.Reduce(_state, e);
+                _state = next;
+            }
             StateChanged?.Invoke(next);
         }
     }
@@ -249,10 +290,10 @@ public sealed class FlashAnythingService : IAsyncDisposable
                 await FlashAllAsync(ct: ct).ConfigureAwait(false);
                 break;
             case AppIntent.ArmAutoflash arm:
-                ArmAutoflash(arm);
+                await ArmAutoflashAsync(arm).ConfigureAwait(false);
                 break;
             case AppIntent.DisarmAutoflash:
-                DisarmAutoflash();
+                await DisarmAutoflashAsync().ConfigureAwait(false);
                 break;
         }
     }
@@ -340,7 +381,13 @@ public sealed class FlashAnythingService : IAsyncDisposable
                 return;
             }
             bool isNew;
-            lock (_gate) { isNew = !_devices.ContainsKey(device.Id); _devices[device.Id] = device; }
+            bool armedOnBridge;
+            lock (_gate)
+            {
+                isNew = !_devices.ContainsKey(device.Id);
+                _devices[device.Id] = device;
+                armedOnBridge = bridge is { } b && FlashSessionCore.IsArmedOnBridge(_session, b);
+            }
 
             // Detection ownership (adr.md Decision 9). While a probe family is armed on this
             // bridge, the loop is the only thing that may say a target is present — it is the only
@@ -348,9 +395,9 @@ public sealed class FlashAnythingService : IAsyncDisposable
             // detections for one physical target, and MaybeAutoflash fires on the first: a double
             // flash, a flash dispatched before the probe established there is an STM32 there at
             // all, or two opens of one port.
-            if (bridge is { } bound && IsArmedOnBridge(bound))
+            if (armedOnBridge)
             {
-                _logger.LogDebug("Discovery: {Id} is on bound bridge {Bridge}; its probe loop owns detection.", device.Id, bound);
+                _logger.LogDebug("Discovery: {Id} is on bound bridge {Bridge}; its probe loop owns detection.", device.Id, bridge);
                 return;
             }
             _logger.LogInformation("Discovery: detected {Kind} {Mode} target {Id} '{Name}' [{Family}] status={Status}.",
@@ -373,14 +420,14 @@ public sealed class FlashAnythingService : IAsyncDisposable
 
     private void ReconcileRemovals()
     {
-        List<string> gone = new();
+        List<DeviceId> gone = new();
         lock (_gate)
         {
             foreach (var id in _devices.Keys)
             {
                 // A target mid-flash is never removed: an application-mode device disappears by design
                 // while it reboots into its bootloader, and its row must persist through the flash.
-                if (_flashingNow.Contains(id)) continue;
+                if (FlashSessionCore.ShouldRetainDuringRemoval(_session, id)) continue;
                 if (!_tracker.Trackers.TryGetValue(id, out var child) || !child.IsPresent)
                     gone.Add(id);
             }
@@ -442,7 +489,8 @@ public sealed class FlashAnythingService : IAsyncDisposable
             new ParallelOptions { MaxDegreeOfParallelism = _maxFlashConcurrency, CancellationToken = ct },
             async (id, token) =>
             {
-                switch (await FlashOneAsync(id, opts, token).ConfigureAwait(false))
+                var (outcome, _, _) = await FlashOneAsync(id, opts, ct).ConfigureAwait(false);
+                switch (outcome)
                 {
                     case FlashOutcome.Succeeded: Interlocked.Increment(ref ok); break;
                     case FlashOutcome.Failed: Interlocked.Increment(ref failed); break;
@@ -454,63 +502,90 @@ public sealed class FlashAnythingService : IAsyncDisposable
 
     /// <summary>Flashes the loaded firmware to one target with the given options; true on success.</summary>
     public async Task<bool> FlashAsync(DeviceId id, FlashOptions? options = null, CancellationToken ct = default)
-        => await FlashOneAsync(id, options ?? FlashOptions.Default, ct).ConfigureAwait(false) == FlashOutcome.Succeeded;
+        => (await FlashOneAsync(id, options ?? FlashOptions.Default, ct).ConfigureAwait(false)).Outcome == FlashOutcome.Succeeded;
 
-    private async Task<FlashOutcome> FlashOneAsync(DeviceId id, FlashOptions options, CancellationToken ct)
+    private async Task<(FlashOutcome Outcome, string? Detail, bool RecordOutcome)> FlashOneAsync(
+        DeviceId id, FlashOptions options, CancellationToken ct,
+        int? armGeneration = null, Action? onQueueConsumed = null)
     {
         // A bound probe fixture is probed on a cadence while it is armed, and a serial port is an
         // exclusive open. Hold the bridge gate for the whole flash so the next probe cycle waits
-        // rather than colliding with it (adr.md Decision 11).
+        // rather than colliding with it (adr.md Decision 11). Gates are never disposed, so waiting
+        // and releasing across probe-loop teardown cannot throw ObjectDisposedException.
         if (GateFor(id) is { } bridgeGate)
         {
             await bridgeGate.WaitAsync(ct).ConfigureAwait(false);
-            try { return await FlashOneCoreAsync(id, options, ct).ConfigureAwait(false); }
+            try { return await FlashOneCoreAsync(id, options, armGeneration, onQueueConsumed, ct).ConfigureAwait(false); }
             finally { bridgeGate.Release(); }
         }
 
-        return await FlashOneCoreAsync(id, options, ct).ConfigureAwait(false);
+        return await FlashOneCoreAsync(id, options, armGeneration, onQueueConsumed, ct).ConfigureAwait(false);
     }
 
-    private async Task<FlashOutcome> FlashOneCoreAsync(DeviceId id, FlashOptions options, CancellationToken ct)
+    private async Task<(FlashOutcome Outcome, string? Detail, bool RecordOutcome)> FlashOneCoreAsync(
+        DeviceId id, FlashOptions options, int? armGeneration, Action? onQueueConsumed, CancellationToken ct)
     {
-        if (State.Find(id) is not { } target) return FlashOutcome.Skipped;
+        if (armGeneration is { } gen)
+        {
+            bool stillCurrent;
+            lock (_gate) stillCurrent = FlashSessionCore.CanRecordAutoflashOutcome(_session, gen);
+            if (!stillCurrent)
+                return (FlashOutcome.Skipped, null, false);
+        }
+
+        if (_state.Find(id) is not { } target)
+            return (FlashOutcome.Skipped, null, armGeneration is not null);
 
         if (CurrentPayload() is null)
         {
             Emit(new AppEvent.OperationFailed(id, "No firmware loaded."));
-            return FlashOutcome.Skipped;
+            return (FlashOutcome.Skipped, "No firmware loaded.", armGeneration is not null);
         }
         if (GetDevice(id) is not { } device)
         {
             Emit(new AppEvent.OperationFailed(id, "Target is no longer connected."));
-            return FlashOutcome.Skipped;
+            return (FlashOutcome.Skipped, "Target is no longer connected.", armGeneration is not null);
         }
 
-        // Hold the row through the flash: an application-mode device disappears (it reboots) and a
-        // bootloader-mode device may briefly drop, but the target must not be reconciled away mid-flash.
-        lock (_gate) _flashingNow.Add(id);
+        // Atomically check exclusivity against FlashingNow (preventing manual + autoflash double-flash)
+        // and transition autoflash items from QueuedAutoflash into FlashingNow.
+        FlashBeginDecision begin;
+        lock (_gate)
+        {
+            (_session, begin) = FlashSessionCore.TryBeginFlash(_session, id, armGeneration);
+            if (armGeneration is not null)
+                onQueueConsumed?.Invoke();
+        }
+
+        switch (begin)
+        {
+            case FlashBeginDecision.Stale:
+                return (FlashOutcome.Skipped, null, false);
+            case FlashBeginDecision.AlreadyFlashing:
+                _logger.LogInformation("Flash {Id}: skipped because a flash is already in progress for this target.", id);
+                return (FlashOutcome.Skipped, "Target is already being flashed.", armGeneration is not null);
+        }
+
+        FlashOutcome outcome;
+        bool recordOutcome;
         try
         {
-            return target.Mode == DeviceMode.Application
+            outcome = target.Mode == DeviceMode.Application
                 ? await FlashApplicationAsync(id, device, options, ct).ConfigureAwait(false)
                 : await FlashBootloaderAsync(id, device, options, ct).ConfigureAwait(false);
         }
         finally
         {
+            EndFlashResult ended;
             lock (_gate)
             {
-                _flashingNow.Remove(id);
-
-                // The row went quiet while this flash was still running — which is what a
-                // successful one looks like. Now that it is finished, honour the repeat.
-                if (_reopenWhenFlashed.Remove(id)
-                    && State.Autoflash is { Repeat: RepeatMode.Silence }
-                    && _flashedThisSession.Remove(id))
-                {
-                    _logger.LogInformation("Autoflash: {Id} left the fixture during its flash; it may flash again (--repeat).", id);
-                }
+                (_session, ended) = FlashSessionCore.EndFlash(_session, id, armGeneration);
             }
+            recordOutcome = ended.RecordAutoflashOutcome;
+            if (ended.ReopenedForRepeat)
+                _logger.LogInformation("Autoflash: {Id} left the fixture during its flash; it may flash again (--repeat).", id);
         }
+        return (outcome, null, recordOutcome);
     }
 
     // Flash a device already in its bootloader: open its programmer and run the shared flash body.
@@ -578,8 +653,8 @@ public sealed class FlashAnythingService : IAsyncDisposable
             : new AppEvent.WaitingForBootloader(id)));
         // Claim the bootloader this entry reboots into for the whole flash, so its transient
         // appearance is neither surfaced as a separate target nor autoflashed.
-        var bootloaderFilter = entry.ExpectedBootloader;
-        lock (_gate) _claimedFilters.Add(bootloaderFilter);
+        long claimToken;
+        lock (_gate) (_session, claimToken) = FlashSessionCore.ClaimBootloader(_session, entry.ExpectedBootloader);
         try
         {
             // Captured across flash attempts by the closure below: RunWithVerificationAsync's verify
@@ -592,7 +667,10 @@ public sealed class FlashAnythingService : IAsyncDisposable
                 if (_registry.Match(bootDevice) is not { } provider)
                     return FlashResult.Fail($"No bootloader provider for the re-enumerated device {bootDevice.Id}.");
                 await using var programmer = await provider.OpenAsync(bootDevice, token).ConfigureAwait(false);
-                var (result, payload) = await RunProgrammerAsync(id, programmer, options, token).ConfigureAwait(false);
+                // Under entry.CanVerify, defer FlashFinished until the independent verification
+                // completes so the UI never sees a premature Verified: false or stale success message.
+                var (result, payload) = await RunProgrammerAsync(
+                    id, programmer, options, token, emitFinished: !entry.CanVerify).ConfigureAwait(false);
                 lastPayload = payload;
                 return result;
             };
@@ -630,11 +708,7 @@ public sealed class FlashAnythingService : IAsyncDisposable
                               + "never confirmed returning to its application) after every retry attempt."
                             : verified.FlashResult.Error);
 
-                // RunProgrammerAsync already emitted FlashFinished for the last individual write
-                // attempt - that result's own Verified is always false (Efm8HidProgrammer.FlashAsync
-                // has no in-session read-back) and, on a persistent mismatch, can even show a stale
-                // success message from a write that later turned out unconfirmed. Re-emit the TRUE,
-                // independently-confirmed final answer so the target's displayed result reflects it.
+                // Emit the single, independently-confirmed final result.
                 Emit(new AppEvent.FlashFinished(id, finalResult));
             }
             else
@@ -666,7 +740,7 @@ public sealed class FlashAnythingService : IAsyncDisposable
         }
         finally
         {
-            lock (_gate) _claimedFilters.Remove(bootloaderFilter);
+            lock (_gate) _session = FlashSessionCore.ReleaseBootloader(_session, claimToken);
         }
     }
 
@@ -676,13 +750,14 @@ public sealed class FlashAnythingService : IAsyncDisposable
     // post-flash verification (RebootAndFlashApplicationAsync, when entry.CanVerify) needs the
     // SAME, possibly-converted bytes the device actually received, not the originally loaded one.
     private async Task<(FlashResult Result, FirmwarePayload? Payload)> RunProgrammerAsync(
-        DeviceId id, IFirmwareProgrammer programmer, FlashOptions options, CancellationToken ct)
+        DeviceId id, IFirmwareProgrammer programmer, FlashOptions options, CancellationToken ct,
+        bool emitFinished = true)
     {
         var (payload, error) = PayloadFor(programmer);
         if (payload is null)
         {
             var failed = FlashResult.Fail(error ?? "No firmware loaded.");
-            Emit(new AppEvent.FlashFinished(id, failed));
+            if (emitFinished) Emit(new AppEvent.FlashFinished(id, failed));
             return (failed, null);
         }
 
@@ -701,7 +776,7 @@ public sealed class FlashAnythingService : IAsyncDisposable
 
         // FlashAsync leaves the bootloader itself when options.LeaveAfterFlash (its final plan step),
         // so we must NOT leave again here — a second leave hits the already-reset device.
-        Emit(new AppEvent.FlashFinished(id, result));
+        if (emitFinished) Emit(new AppEvent.FlashFinished(id, result));
         return (result, payload);
     }
 
@@ -739,7 +814,7 @@ public sealed class FlashAnythingService : IAsyncDisposable
     /// at most once this armed session. Requires a loaded image. The per-device decision is the pure
     /// <see cref="AutoflashPolicy"/>.
     /// </summary>
-    private void ArmAutoflash(AppIntent.ArmAutoflash arm)
+    private async Task ArmAutoflashAsync(AppIntent.ArmAutoflash arm)
     {
         // Every refusal below disarms as well as reporting, which AutoflashArmFailed does. A failed
         // re-arm that left the previous session running would be the worst of both: the operator is
@@ -748,38 +823,41 @@ public sealed class FlashAnythingService : IAsyncDisposable
         // says nothing about the firmware.
         if (CurrentPayload() is null)
         {
-            StopProbeLoops();
-            Emit(new AppEvent.AutoflashArmFailed("Load a firmware image before arming autoflash."));
+            await StopProbeLoopsAsync().ConfigureAwait(false);
+            EmitWithSession<object?>(
+                new AppEvent.AutoflashArmFailed("Load a firmware image before arming autoflash."),
+                s => (FlashSessionCore.Disarm(s), null));
             return;
         }
         if (!TryBindBridges(arm, out var bridges, out string? bindError))
         {
-            StopProbeLoops();
-            Emit(new AppEvent.AutoflashArmFailed(bindError));
+            await StopProbeLoopsAsync().ConfigureAwait(false);
+            EmitWithSession<object?>(
+                new AppEvent.AutoflashArmFailed(bindError),
+                s => (FlashSessionCore.Disarm(s), null));
             return;
         }
 
-        lock (_gate)
-        {
-            _flashedThisSession.Clear();
-            _reopenWhenFlashed.Clear();
-        }
-        Emit(new AppEvent.AutoflashArmed(
-            new AutoflashConfig(arm.Family, arm.Options)
-            {
-                Bridges = bridges,
-                Repeat = arm.Repeat,
-                BoundPorts = arm.Ports.IsDefault ? ImmutableArray<SerialPortName>.Empty : arm.Ports,
-            }));
+        await StopProbeLoopsAsync().ConfigureAwait(false);
 
-        StartProbeLoops(bridges);
+        var config = new AutoflashConfig(arm.Family, arm.Options)
+        {
+            Bridges = bridges,
+            Repeat = arm.Repeat,
+            BoundPorts = arm.Ports.IsDefault ? ImmutableArray<SerialPortName>.Empty : arm.Ports,
+        };
+        int armGeneration = EmitWithSession(
+            new AppEvent.AutoflashArmed(config),
+            s => FlashSessionCore.Arm(s, config));
+
+        StartProbeLoops(bridges, arm.Family);
 
         // Evaluate targets already present at arm time (arming a bench with boards already
         // connected) — but only passively-identified ones. A probe row exists as soon as the
         // watcher sees the bridge, before anything has asked what is behind it, so flashing it here
         // would act on a fixture that might be empty. Only a positive probe makes a probe target
         // eligible, and that arrives through OnProbeAction.
-        foreach (var id in State.Targets
+        foreach (var id in _state.Targets
                      .Where(t => t.Identification == IdentificationMode.Passive)
                      .Select(t => t.Id).ToList())
         {
@@ -787,7 +865,7 @@ public sealed class FlashAnythingService : IAsyncDisposable
             // flashed later, by OnTrackerState on its first Active tick.
             if (!_tracker.Trackers.TryGetValue(id, out var child) || !child.IsActive)
                 continue;
-            MaybeAutoflash(id);
+            MaybeAutoflash(id, armGeneration);
         }
     }
 
@@ -851,121 +929,102 @@ public sealed class FlashAnythingService : IAsyncDisposable
         return true;
     }
 
-    /// <summary>
-    /// How to name a target in the session audit. A fixture reads as its port, not as the bridge's
-    /// USB instance id — the id is unreadable and it names the wrong thing, since what was flashed
-    /// is whatever board happened to be in that fixture.
-    /// </summary>
-    private string? LabelFor(DeviceId id)
-    {
-        lock (_gate) return State.Find(id)?.OperatorLabel;
-    }
-
     /// <summary>Whether the named family identifies its targets by probing rather than by VID/PID.</summary>
     private bool IsProbeFamily(string family) =>
         _registry.Providers.FirstOrDefault(p => string.Equals(p.Name, family, StringComparison.Ordinal))
             is { Identification: not IdentificationMode.Passive };
 
-    private void DisarmAutoflash()
+    private async Task DisarmAutoflashAsync()
     {
-        StopProbeLoops();
-        lock (_gate)
-        {
-            _flashedThisSession.Clear();
-            _reopenWhenFlashed.Clear();
-        }
+        lock (_gate) _session = FlashSessionCore.Disarm(_session);
+        await StopProbeLoopsAsync().ConfigureAwait(false);
         Emit(new AppEvent.AutoflashDisarmed());
-    }
-
-    /// <summary>Whether a probe loop is currently running for this bridge.</summary>
-    private bool IsArmedOnBridge(BridgeIdentity bridge)
-    {
-        lock (_gate) return _probeLoops.ContainsKey(bridge);
     }
 
     /// <summary>
     /// Starts one loop per bound bridge. Cancellation is the operator disarming, and it is the
     /// stop — a fixture sitting empty is the normal resting state, so a loop slows down rather
-    /// than giving up.
+    /// than giving up. Callers stop existing loops first via <see cref="StopProbeLoopsAsync"/>.
     /// </summary>
-    private void StartProbeLoops(ImmutableHashSet<BridgeIdentity> bridges)
+    private void StartProbeLoops(ImmutableHashSet<BridgeIdentity> bridges, string family)
     {
-        StopProbeLoops();
-
-        string? family = State.Autoflash?.Family;
-
         // Probe families only. A passive family armed with ports would otherwise get a loop poking
         // its targets while detection ownership suppressed the watcher events those targets are
         // actually identified by — the family would stop working in exchange for nothing.
-        if (bridges.IsEmpty || family is null || !IsProbeFamily(family)
+        if (bridges.IsEmpty || !IsProbeFamily(family)
             || _registry.Providers.FirstOrDefault(
                 p => string.Equals(p.Name, family, StringComparison.Ordinal)) is not { } provider)
         {
             return;
         }
 
-        int generation;
-        lock (_gate) generation = ++_probeGeneration;
-
-        foreach (var bridge in bridges)
+        List<(BridgeIdentity Bridge, ProbeLoopHandle Handle, SerialProbeLoop Loop)> toStart;
+        lock (_gate)
         {
-            var cts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
-            var gate = new SemaphoreSlim(1, 1);
-            var loop = new SerialProbeLoop(
-                bridge, ResolveBoundBridge, provider,
-                action => OnProbeAction(bridge, generation, action),
-                (delay, token) => Task.Delay(delay, TimeProvider, token), ProbeCadence, StalledProbeCadence)
-            {
-                Gate = gate,
-            };
+            if (_session.Armed is not { } armed || !string.Equals(armed.Family, family, StringComparison.Ordinal))
+                return;
 
-            var task = Task.Run(() => loop.RunAsync(cts.Token), CancellationToken.None);
-            lock (_gate)
+            (_session, int generation) = FlashSessionCore.StartProbeLoops(_session, bridges);
+            toStart = new List<(BridgeIdentity, ProbeLoopHandle, SerialProbeLoop)>(bridges.Count);
+            foreach (var bridge in bridges)
             {
-                _probeLoops[bridge] = new ProbeSession(task, cts, generation);
-                _probeGates[bridge] = gate;
+                if (!_probeGates.TryGetValue(bridge, out var gate))
+                    _probeGates[bridge] = gate = new SemaphoreSlim(1, 1);
+
+                var cts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                var handle = new ProbeLoopHandle(cts);
+                var loop = new SerialProbeLoop(
+                    bridge, ResolveBoundBridge, provider,
+                    action => OnProbeAction(bridge, generation, action),
+                    (delay, token) => Task.Delay(delay, TimeProvider, token), ProbeCadence, StalledProbeCadence)
+                {
+                    Gate = gate,
+                };
+                _probeLoops.Add(handle);
+                toStart.Add((bridge, handle, loop));
             }
+        }
+
+        foreach (var (bridge, handle, loop) in toStart)
+        {
+            handle.Task = Task.Run(() => loop.RunAsync(handle.Cts.Token), CancellationToken.None);
             _logger.LogInformation("Autoflash: probing {Bridge} every {Cadence}.", bridge, ProbeCadence);
         }
     }
 
-    /// <summary>Cancels every probe loop and waits for it to stop before returning.</summary>
-    /// <remarks>
-    /// Waiting is the point. Cancellation does not reach a probe already inside the provider open
-    /// call, so without this a loop can finish its cycle and call back after a disarm — or after a
-    /// re-arm has installed replacements, where the callback would be attributed to a session it
-    /// knows nothing about. The generation check in <see cref="OnProbeAction"/> catches the
-    /// callback that still slips through; this bounds how long that window is.
-    /// </remarks>
-    private void StopProbeLoops()
+    /// <summary>
+    /// Cancels every probe loop and asynchronously awaits its completion before disposing its
+    /// <see cref="CancellationTokenSource"/>. Bridge semaphores are intentionally kept alive so
+    /// active or racing flashes never observe <see cref="ObjectDisposedException"/>.
+    /// </summary>
+    private async Task StopProbeLoopsAsync()
     {
-        ProbeSession[] running;
-        SemaphoreSlim[] gates;
+        ProbeLoopHandle[] running;
         lock (_gate)
         {
-            running = _probeLoops.Values.ToArray();
-            gates = _probeGates.Values.ToArray();
+            _session = FlashSessionCore.StopProbeLoops(_session);
+            if (_probeLoops.Count == 0)
+                return;
+            running = _probeLoops.ToArray();
             _probeLoops.Clear();
-            _probeGates.Clear();
-            _probeGeneration++;   // anything already in flight is now stale
         }
 
-        foreach (var session in running)
-            session.Cts.Cancel();
+        foreach (var handle in running)
+            handle.Cts.Cancel();
 
         try
         {
-            Task.WhenAll(running.Select(r => r.Task)).Wait(TimeSpan.FromSeconds(5));
+            await Task.WhenAll(running.Select(r => r.Task)).ConfigureAwait(false);
         }
         catch
         {
             // A loop that faulted on the way out has already reported through OnProbeAction.
         }
-
-        foreach (var session in running)
-            session.Cts.Dispose();
-        foreach (var gate in gates)
-            gate.Dispose();
+        finally
+        {
+            foreach (var handle in running)
+                handle.Cts.Dispose();
+        }
     }
 
     /// <summary>
@@ -979,7 +1038,7 @@ public sealed class FlashAnythingService : IAsyncDisposable
     {
         lock (_gate)
         {
-            return State.Find(id)?.Bridge is { } bound && _probeGates.TryGetValue(bound, out var gate)
+            return _state.Find(id)?.Bridge is { } bound && _probeGates.TryGetValue(bound, out var gate)
                 ? gate
                 : null;
         }
@@ -1006,97 +1065,39 @@ public sealed class FlashAnythingService : IAsyncDisposable
     /// <summary>Turns one probe row action into the app's existing target lifecycle.</summary>
     private void OnProbeAction(BridgeIdentity bridge, int generation, ProbeRowAction action)
     {
-        var device = ResolveBoundBridge(bridge);
-
-        // Drop callbacks from a loop that is no longer the current one. A probe inside the
-        // provider open call when the operator disarms still finishes and still calls back, and
-        // after a re-arm that callback would otherwise be attributed to the new session family —
-        // and could enqueue a flash off a probe belonging to the old one.
+        DeviceInfo? device = ResolveBoundBridge(bridge);
+        ProbeActionDecision decision;
         lock (_gate)
         {
-            if (!_probeLoops.TryGetValue(bridge, out var session) || session.Generation != generation)
-                return;
-
-            if (device is not null)
-                session.LastDevice = device.Id;
+            (_session, decision) = FlashSessionCore.HandleProbeAction(_session, bridge, generation, action, device?.Id);
         }
 
-        switch (action)
+        switch (decision)
         {
-            case ProbeRowAction.Detected detected when device is not null:
+            case ProbeActionDecision.Detected detected when device is not null:
                 Emit(new AppEvent.TargetDetected(
-                    device.Id, DisplayName(device), State.Autoflash?.Family ?? "serial",
+                    detected.Id, DisplayName(device), detected.Family,
                     IdentificationMode.Probe, DeviceMode.Bootloader, bridge, device.PortName));
-                Emit(new AppEvent.TargetIdentified(device.Id, detected.Identity));
-                MaybeAutoflash(device.Id);
+                Emit(new AppEvent.TargetIdentified(detected.Id, detected.Identity));
+                MaybeAutoflash(detected.Id, detected.ArmGeneration);
                 break;
 
             // Removal and faults still have to be reported when the bridge itself has gone — that
-            // is exactly when they matter most. The last device the loop saw is what names them,
-            // because there is nothing left to resolve.
-            case ProbeRowAction.Removed:
-                if (LastDeviceFor(bridge) is { } removed)
-                {
-                    ReopenGateIfRepeating(removed);
-                    Emit(new AppEvent.TargetRemoved(removed));
-                }
+            // is exactly when they matter most. FlashSessionCore remembers the last device seen.
+            case ProbeActionDecision.Removed removed:
+                if (removed.DeferredForRepeat)
+                    _logger.LogDebug("Autoflash: {Id} went quiet mid-flash; deferring its repeat until that flash finishes.", removed.Id);
+                else if (removed.ReopenedForRepeat)
+                    _logger.LogInformation("Autoflash: {Id} left the fixture; it may flash again (--repeat).", removed.Id);
+                Emit(new AppEvent.TargetRemoved(removed.Id));
                 break;
 
-            case ProbeRowAction.Faulted faulted:
+            case ProbeActionDecision.Faulted faulted:
                 _logger.LogWarning("Autoflash: probe loop for {Bridge} stopped: {Message}", bridge, faulted.Message);
-                if (LastDeviceFor(bridge) is { } faultedId)
+                if (faulted.DeviceId is { } faultedId)
                     Emit(new AppEvent.OperationFailed(faultedId, faulted.Message));
-                lock (_gate)
-                {
-                    _probeLoops.Remove(bridge);
-                    if (_probeGates.Remove(bridge, out var gate)) gate.Dispose();
-                }
                 break;
         }
-    }
-
-    /// <summary>
-    /// Lets a fixture flash the next board, when the operator armed it to (adr.md Decision 10).
-    /// </summary>
-    /// <remarks>
-    /// The default is one flash per bound bridge per armed session, which is Decision 5 unchanged:
-    /// a fixture produces the same <see cref="DeviceId"/> for every board, so the existing
-    /// already-flashed set is what stops a second one. Reopening it is the whole of
-    /// <c>--repeat</c>, and it is opt-in because the evidence a board left is weaker than the
-    /// evidence one arrived — silence cannot tell a departure from a part that reset while seated.
-    /// </remarks>
-    private void ReopenGateIfRepeating(DeviceId id)
-    {
-        lock (_gate)
-        {
-            if (State.Autoflash is not { Repeat: RepeatMode.Silence })
-                return;
-
-            // A successful flash *causes* the silence that retracts the row: LeaveAfterFlash jumps
-            // the part to its application and it stops answering AN3155. So a Removed routinely
-            // arrives while that very flash is still running, and reopening then would let the next
-            // Detected enqueue the same row again — a second outstanding flash on a fixture that
-            // reports the same DeviceId for every board, with a worker pool happy to run both.
-            // Defer instead, and let the flash's own completion reopen it.
-            if (_flashingNow.Contains(id))
-            {
-                _reopenWhenFlashed.Add(id);
-                _logger.LogDebug("Autoflash: {Id} went quiet mid-flash; deferring its repeat until that flash finishes.", id);
-                return;
-            }
-
-            if (_flashedThisSession.Remove(id))
-                _logger.LogInformation("Autoflash: {Id} left the fixture; it may flash again (--repeat).", id);
-        }
-    }
-
-    /// <summary>The device this bridge resolves to, or the last one it did before it vanished.</summary>
-    private DeviceId? LastDeviceFor(BridgeIdentity bridge)
-    {
-        if (ResolveBoundBridge(bridge) is { } device)
-            return device.Id;
-
-        lock (_gate) return _probeLoops.TryGetValue(bridge, out var session) ? session.LastDevice : null;
     }
 
     /// <summary>
@@ -1105,77 +1106,97 @@ public sealed class FlashAnythingService : IAsyncDisposable
     /// every detection (no-op unless armed) and for present targets on arm. The decide-and-mark is
     /// atomic under <c>_gate</c>, so a racing re-detection of the same id is deduped (never double-enqueued).
     /// </summary>
-    private void MaybeAutoflash(DeviceId id)
+    private void MaybeAutoflash(DeviceId id, int? expectedArmGeneration = null)
     {
-        bool enqueue = false;
-        string? skipReason = null;
+        AutoflashSessionDecision decision;
         lock (_gate)
         {
-            if (State.Autoflash is not { } armed || State.Find(id) is not { } target)
+            if (_state.Find(id) is not { } target)
                 return;
-            switch (AutoflashPolicy.Decide(armed, target, _flashedThisSession))
-            {
-                case AutoflashAction.Flash:
-                    _flashedThisSession.Add(id); // mark now so a rapid re-appearance dedupes
-                    enqueue = true;
-                    break;
-                case AutoflashAction.Skip skip:
-                    skipReason = skip.Reason;
-                    break;
-            }
+            (_session, decision) = FlashSessionCore.DecideAutoflash(_session, target, expectedArmGeneration);
         }
-        // Capture the label now, not when the outcome lands. A fixture reuses one DeviceId across
-        // boards and its row's identity moves on as later probes arrive, so reading it at
-        // completion can describe the board that came next — or, if the row was retracted first,
-        // fall back to the unreadable bridge id. The name has to belong to this operation.
-        if (enqueue) _autoflashQueue.Writer.TryWrite((id, LabelFor(id)));
-        else if (skipReason is not null)
-            Emit(new AppEvent.AutoflashOutcome(id, AutoflashOutcomeKind.Skipped, skipReason, LabelFor(id)));
+
+        // Capture the label and arm generation now, not when the outcome lands. A fixture reuses one
+        // DeviceId across boards and a re-arm replaces the session; both must belong to this operation.
+        switch (decision)
+        {
+            case AutoflashSessionDecision.Enqueue enq:
+                _autoflashQueue.Writer.TryWrite((enq.Id, enq.Label, enq.ArmGeneration));
+                break;
+            case AutoflashSessionDecision.Skip skip:
+                EmitIfCurrentArm(skip.ArmGeneration,
+                    new AppEvent.AutoflashOutcome(skip.Id, AutoflashOutcomeKind.Skipped, skip.Reason, skip.Label));
+                break;
+        }
     }
 
     // An autoflash worker: one of _maxFlashConcurrency identical workers draining the shared queue.
-    // Each pulls a queued device, flashes it, and folds the outcome into the session tally. Several
-    // run at once, so up to _maxFlashConcurrency boards flash concurrently; dedupe-before-enqueue
-    // guarantees a device is never handed to two workers. Runs for the service's lifetime.
+    // Each pulls a queued device, validates its arm generation, flashes it, and folds the outcome
+    // into that session's tally. Several run at once, so up to _maxFlashConcurrency boards flash
+    // concurrently; dedupe-before-enqueue and FlashingNow exclusion guarantee no two workers flash
+    // the same device. Runs for the service's lifetime.
     private async Task RunAutoflashQueueAsync(CancellationToken ct)
     {
         try
         {
-            await foreach (var (id, label) in _autoflashQueue.Reader.ReadAllAsync(ct).ConfigureAwait(false))
+            await foreach (var (id, label, armGeneration) in _autoflashQueue.Reader.ReadAllAsync(ct).ConfigureAwait(false))
             {
-                AutoflashConfig? armed;
-                lock (_gate) armed = State.Autoflash;
-                if (armed is null)
-                {
-                    Emit(new AppEvent.AutoflashOutcome(id, AutoflashOutcomeKind.Skipped, "disarmed before flash", label));
-                    continue;
-                }
-
                 // Re-check activity before the flash opens the device (ADR-0088 D1). The enqueue
                 // happened on an Active tick, but a Deactivated can land before the worker reaches
                 // the target — it stays present, so the removal path does not fire and the cached
                 // DeviceInfo is stale-active. Skipping here turns a target that is already inactive
-                // at pickup into a clean skip rather than a failed open. The residual window between
-                // this check and the native open cannot be closed against a device that may
-                // deactivate at any instant, including during the open itself; there the open fails
-                // and is caught as one attempt. The mark is left in place — a target skipped here is
-                // not retried until the next arm, matching the disarm skip above and the pre-#204
-                // behaviour where a presence open failed and stayed marked. Deliberately not
-                // un-marked: doing so races a reactivation's own enqueue and can lose the edge.
-                if (!_tracker.Trackers.TryGetValue(id, out var child) || !child.IsActive)
+                // at pickup into a clean skip rather than a failed open.
+                bool isActive = _tracker.Trackers.TryGetValue(id, out var child) && child.IsActive;
+                AutoflashDequeueDecision decision;
+                lock (_gate)
                 {
-                    Emit(new AppEvent.AutoflashOutcome(id, AutoflashOutcomeKind.Skipped, "target went inactive before flash", label));
-                    continue;
+                    (_session, decision) = FlashSessionCore.DequeueAutoflash(_session, id, armGeneration, isActive);
                 }
 
-                var outcome = await FlashOneAsync(id, armed.Options, ct).ConfigureAwait(false);
-                var (kind, detail) = outcome switch
+                switch (decision)
                 {
-                    FlashOutcome.Succeeded => (AutoflashOutcomeKind.Flashed, (string?)null),
-                    FlashOutcome.Failed => (AutoflashOutcomeKind.Failed, State.Find(id)?.LastError),
-                    _ => (AutoflashOutcomeKind.Skipped, State.Find(id)?.LastError ?? "skipped"),
-                };
-                Emit(new AppEvent.AutoflashOutcome(id, kind, detail, label));
+                    case AutoflashDequeueDecision.RejectStale:
+                        _logger.LogDebug("Autoflash: dropping stale queued target {Id} (arm generation {Gen}).", id, armGeneration);
+                        continue;
+
+                    case AutoflashDequeueDecision.Skip skip:
+                        EmitIfCurrentArm(armGeneration,
+                            new AppEvent.AutoflashOutcome(id, AutoflashOutcomeKind.Skipped, skip.Reason, label));
+                        continue;
+
+                    case AutoflashDequeueDecision.Proceed proceed:
+                        bool queueConsumed = false;
+                        try
+                        {
+                            var (outcome, detail, recordOutcome) = await FlashOneAsync(
+                                id, proceed.Options, ct, armGeneration, () => queueConsumed = true).ConfigureAwait(false);
+                            if (recordOutcome)
+                            {
+                                var (kind, outcomeDetail) = outcome switch
+                                {
+                                    FlashOutcome.Succeeded => (AutoflashOutcomeKind.Flashed, (string?)null),
+                                    FlashOutcome.Failed => (AutoflashOutcomeKind.Failed, detail ?? _state.Find(id)?.LastError),
+                                    _ => (AutoflashOutcomeKind.Skipped, detail ?? _state.Find(id)?.LastError ?? "skipped"),
+                                };
+                                EmitIfCurrentArm(armGeneration,
+                                    new AppEvent.AutoflashOutcome(id, kind, outcomeDetail, label));
+                            }
+                        }
+                        finally
+                        {
+                            if (!queueConsumed)
+                            {
+                                bool reopened;
+                                lock (_gate)
+                                {
+                                    (_session, reopened) = FlashSessionCore.AbandonQueuedAutoflash(_session, id, armGeneration);
+                                }
+                                if (reopened)
+                                    _logger.LogInformation("Autoflash: {Id} left the fixture before its queued flash started; it may flash again (--repeat).", id);
+                            }
+                        }
+                        break;
+                }
             }
         }
         catch (OperationCanceledException) { /* service disposing */ }
@@ -1183,21 +1204,10 @@ public sealed class FlashAnythingService : IAsyncDisposable
 
     // The one-at-a-time gate for the given family, or null when app-mode flashes may run concurrently.
     // The decision turns on whether the correlation mode has a per-board *distinguisher* that survives
-    // the mode switch (reads the *service-wide* _entryOptions.Correlation):
-    //   • FirstAppearance — NO distinguisher: the re-enumerated bootloader is the shared no-serial id,
-    //     so two concurrent waits would both correlate to the first-appearing bootloader (collapsing
-    //     onto one board). Serialize — the safe fallback for any family exposing neither serial nor port.
-    //   • BySerial / ByLocationPath — HAS a distinguisher (the surviving serial, resp. the stable USB
-    //     port): each concurrent wait correlates to its OWN board exactly, so flashing is parallel-safe.
-    //     No gate. ByLocationPath is what unlocks concurrency for no-serial families such as EFM8/
-    //     Treehopper, superseding #220's blanket serialization for them.
-    // (Today one correlation mode covers all entries; if BootloaderEntryOptions ever becomes per-entry,
-    // thread that per-entry mode through here so the decision is genuinely per-family.) The gate is
-    // keyed per family name and memoized, so each family's app-mode flashes share one semaphore and
-    // distinct families never block each other.
-    private SemaphoreSlim? SerializationGateFor(string family)
+    // the mode switch (FlashSessionCore.RequiresFamilySerialization).
+    internal SemaphoreSlim? SerializationGateFor(string family)
     {
-        if (_entryOptions.Correlation != DeviceCorrelationMode.FirstAppearance)
+        if (!FlashSessionCore.RequiresFamilySerialization(_entryOptions.Correlation))
             return null; // has a distinguisher (BySerial / ByLocationPath): concurrent app-mode flashing is safe.
         lock (_gate)
         {
@@ -1216,12 +1226,7 @@ public sealed class FlashAnythingService : IAsyncDisposable
     // rebooted into, driven by the orchestration rather than surfaced as its own target).
     private bool IsClaimed(DeviceInfo device)
     {
-        lock (_gate)
-        {
-            foreach (var filter in _claimedFilters)
-                if (filter.Matches(device)) return true;
-            return false;
-        }
+        lock (_gate) return FlashSessionCore.IsClaimed(_session, device);
     }
 
     // The loaded payload, read under _gate: it's written by LoadFirmwareAsync on a dispatch thread and
@@ -1238,9 +1243,9 @@ public sealed class FlashAnythingService : IAsyncDisposable
     {
         _trackerSub.Dispose();
 
-        // Before _cts.Cancel: the loops hold linked sources, and cancelling them here means their
-        // own dispose does not race the one below.
-        StopProbeLoops();
+        // Before _cts.Cancel: the loops hold linked sources, and awaiting their stop here ensures
+        // every loop task has exited before _cts is disposed below.
+        await StopProbeLoopsAsync().ConfigureAwait(false);
 
         _cts.Cancel();
         _autoflashQueue.Writer.TryComplete();
@@ -1248,11 +1253,9 @@ public sealed class FlashAnythingService : IAsyncDisposable
         await _watcher.DisposeAsync().ConfigureAwait(false);
         _cts.Dispose();
         _startGate.Dispose();
-        lock (_gate)
-        {
-            foreach (var gate in _familyGates.Values) gate.Dispose();
-            _familyGates.Clear();
-        }
+        // Do not dispose _probeGates or _familyGates: SemaphoreSlim allocates no OS handle unless
+        // AvailableWaitHandle is touched (it never is here), preventing ObjectDisposedException for
+        // active or racing waiters during teardown.
     }
 
     /// <summary>Bridges the MultiDeviceTracker's IObservable to <see cref="OnTrackerState"/>.</summary>
