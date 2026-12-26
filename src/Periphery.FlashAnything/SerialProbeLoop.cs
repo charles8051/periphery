@@ -93,11 +93,13 @@ internal sealed class SerialProbeLoop
                 catch (OperationCanceledException) { return; }
 
                 try { outcome = await ProbeOnceAsync(ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
                 finally { gate.Release(); }
             }
             else
             {
-                outcome = await ProbeOnceAsync(ct).ConfigureAwait(false);
+                try { outcome = await ProbeOnceAsync(ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
             }
 
             var (next, action) = ProbeRowPolicy.Advance(State, outcome);
