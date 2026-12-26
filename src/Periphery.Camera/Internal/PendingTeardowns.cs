@@ -3,6 +3,7 @@
 
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
+using Periphery.Camera.Core;
 
 namespace Periphery.Camera.Internal;
 
@@ -127,7 +128,7 @@ internal static partial class PendingTeardowns
     /// steps that do eventually come back, which
     /// <see cref="CameraDiagnostics.AbandonedTeardownDuration"/> records.
     /// </remarks>
-    internal static readonly TimeSpan RefusalWindow = TimeSpan.FromSeconds(60);
+    internal static readonly TimeSpan RefusalWindow = PendingTeardownPolicy.Default.RefusalWindow;
 
     /// <summary>
     /// The longest a device is refused in total, however many steps pile up on
@@ -150,7 +151,7 @@ internal static partial class PendingTeardowns
     /// minutes rather than the 14 hours that motivated all of this.
     /// </para>
     /// </remarks>
-    internal static readonly TimeSpan RefusalCeiling = TimeSpan.FromMinutes(5);
+    internal static readonly TimeSpan RefusalCeiling = PendingTeardownPolicy.Default.RefusalCeiling;
 
     /// <summary>Devices with at least one abandoned teardown step still running.</summary>
     internal static int Count => s_pending.Count;
@@ -166,7 +167,7 @@ internal static partial class PendingTeardowns
         var entry = s_pending.AddOrUpdate(
             deviceId,
             _ => NewEntry(deviceId, step, settled, clock),
-            (_, existing) => existing.With(step, settled));
+            (_, existing) => existing.With(step, settled, clock));
 
         // Remove the entry once its composite completes, and only if it is still
         // the entry registered here. A later Register on the same device replaces
@@ -186,12 +187,13 @@ internal static partial class PendingTeardowns
         return entry;
     }
 
-    // One clock read for both anchors on a device's first abandonment: two reads
-    // would make SinceLastAbandoned differ from PendingFor by the gap between them.
-    private static PendingTeardown NewEntry(string deviceId, string step, Task settled, TimeProvider clock)
+    // Anchor each fresh entry to a single clock origin so elapsed offsets start at
+    // zero and cannot drift between FirstAbandonedAt and LastAbandonedAt.
+    internal static PendingTeardown NewEntry(string deviceId, string step, Task settled, TimeProvider clock)
     {
-        long at = clock.GetTimestamp();
-        return new PendingTeardown(deviceId, [step], settled, at, at, clock);
+        long originTicks = clock.GetTimestamp();
+        var record = PendingTeardownLedger.Start(deviceId, step, TimeSpan.Zero);
+        return new PendingTeardown(record, settled, originTicks, clock);
     }
 
     /// <summary>The pending teardown on <paramref name="deviceId"/>, or null when none is.</summary>
@@ -217,12 +219,11 @@ internal static partial class PendingTeardowns
         if (Find(deviceId) is not { } pending)
             return;
 
-        // One sample decides and reports. Reading the clock again inside
-        // ToException let the boundary move between the two, so a refusal could
-        // be raised carrying a remaining time of zero or less.
-        var remaining = pending.RemainingRefusal;
-        if (remaining > TimeSpan.Zero)
-            throw pending.ToException(remaining);
+        // One sample decides and reports, so the refusal decision, remaining
+        // duration, and pending age can never disagree (issue #370).
+        var decision = pending.Evaluate();
+        if (decision.IsRefused)
+            throw pending.ToException(decision);
     }
 
     /// <summary>
@@ -247,16 +248,18 @@ internal static partial class PendingTeardowns
         if (Find(deviceId) is not { } pending)
             return;
 
-        if (pending.RemainingRefusal > TimeSpan.Zero)
-            throw pending.ToException(pending.RemainingRefusal);
+        // One sample decides, reports on refusal, and logs on expiry (issue #370).
+        var decision = pending.Evaluate();
+        if (decision.IsRefused)
+            throw pending.ToException(decision);
 
         CameraDiagnostics.TeardownRefusalsExpired.Add(1);
         LogRefusalExpired(
             logger,
             deviceId,
             string.Join(", ", pending.Steps),
-            pending.PendingFor.TotalSeconds,
-            RefusalWindow.TotalSeconds);
+            PendingTeardownLedger.CeilTenthsOfSecond(decision.PendingFor),
+            decision.Window.TotalSeconds);
     }
 
     [LoggerMessage(
@@ -306,35 +309,33 @@ internal static partial class PendingTeardowns
 }
 
 /// <summary>
-/// One device's abandoned teardown: which steps overran, when the first one did,
-/// and a task that completes when all of them have finished.
+/// One device's abandoned teardown: an immutable <see cref="PendingTeardownEntry"/>
+/// paired with its completion task and the clock that owns its origin timestamp.
 /// </summary>
 internal sealed class PendingTeardown
 {
-    private readonly long _firstAbandonedAt;
-    private readonly long _lastAbandonedAt;
+    private readonly long _originTicks;
     private readonly TimeProvider _clock;
 
     internal PendingTeardown(
-        string deviceId,
-        IReadOnlyList<string> steps,
+        PendingTeardownEntry record,
         Task completion,
-        long firstAbandonedAt,
-        long lastAbandonedAt,
+        long originTicks,
         TimeProvider clock)
     {
-        DeviceId = deviceId;
-        Steps = steps;
+        Record = record;
         Completion = completion;
-        _firstAbandonedAt = firstAbandonedAt;
-        _lastAbandonedAt = lastAbandonedAt;
+        _originTicks = originTicks;
         _clock = clock;
     }
 
-    internal string DeviceId { get; }
+    /// <summary>Pure immutable timing and step metadata for this teardown.</summary>
+    internal PendingTeardownEntry Record { get; }
+
+    internal string DeviceId => Record.DeviceId;
 
     /// <summary>The steps that overran, in the order they were abandoned.</summary>
-    internal IReadOnlyList<string> Steps { get; }
+    internal IReadOnlyList<string> Steps => Record.Steps;
 
     /// <summary>Completes, always successfully, once every abandoned step has finished.</summary>
     internal Task Completion { get; }
@@ -345,10 +346,10 @@ internal sealed class PendingTeardown
     /// one the field report sampled, so it stays anchored to the first step even
     /// as later ones join the composite.
     /// </remarks>
-    internal TimeSpan PendingFor => _clock.GetElapsedTime(_firstAbandonedAt);
+    internal TimeSpan PendingFor => Evaluate().PendingFor;
 
     /// <summary>Time since the most recent step on this device was abandoned.</summary>
-    internal TimeSpan SinceLastAbandoned => _clock.GetElapsedTime(_lastAbandonedAt);
+    internal TimeSpan SinceLastAbandoned => Evaluate().SinceLastAbandoned;
 
     /// <summary>
     /// How much longer this device is refused. Zero or less means it is not.
@@ -374,19 +375,19 @@ internal sealed class PendingTeardown
     /// refusal is the value written into its message.
     /// </para>
     /// </remarks>
-    internal TimeSpan RemainingRefusal
-    {
-        get
-        {
-            long now = _clock.GetTimestamp();
-            var byWindow = PendingTeardowns.RefusalWindow - _clock.GetElapsedTime(_lastAbandonedAt, now);
-            var byCeiling = PendingTeardowns.RefusalCeiling - _clock.GetElapsedTime(_firstAbandonedAt, now);
-            return byWindow < byCeiling ? byWindow : byCeiling;
-        }
-    }
+    internal TimeSpan RemainingRefusal => Evaluate().Remaining;
 
     /// <summary>
-    /// This entry plus a newly abandoned <paramref name="step"/>.
+    /// Samples the entry's clock once and evaluates the default refusal policy at
+    /// that single timestamp.
+    /// </summary>
+    internal PendingTeardownDecision Evaluate() =>
+        PendingTeardownLedger.Evaluate(Record, SampleNow(), PendingTeardownPolicy.Default);
+
+    /// <summary>
+    /// This entry plus a newly abandoned <paramref name="step"/>, or a brand-new
+    /// entry anchored to <paramref name="clock"/> when the prior composite has
+    /// already completed.
     /// </summary>
     /// <remarks>
     /// Both accumulations are bounded, because a refusal that expires makes an
@@ -398,26 +399,29 @@ internal sealed class PendingTeardown
     /// printed the same three names hundreds of times over.
     /// <para>
     /// Steps are therefore distinct by name: there are only three, and which ones
-    /// are parked is the diagnostic, not how many times each was retried. The
-    /// completion chain drops an already-completed link rather than nesting under
-    /// it, so its depth tracks the calls parked at the same time rather than the
-    /// calls ever parked.
+    /// are parked is the diagnostic, not how many times each was retried. When the
+    /// prior composite has already completed (and its removal continuation has not
+    /// yet run), a fresh entry is started so the dead teardown's stale
+    /// first-abandonment anchor, steps, and clock are never inherited (issue #370).
     /// </para>
     /// </remarks>
-    internal PendingTeardown With(string step, Task settledWork)
+    internal PendingTeardown With(string step, Task settledWork, TimeProvider clock)
     {
-        IReadOnlyList<string> steps = Steps.Contains(step) ? Steps : [.. Steps, step];
-        var completion = Completion.IsCompleted ? settledWork : Task.WhenAll(Completion, settledWork);
-        return new(DeviceId, steps, completion, _firstAbandonedAt, _clock.GetTimestamp(), _clock);
+        if (Completion.IsCompleted)
+            return PendingTeardowns.NewEntry(DeviceId, step, settledWork, clock);
+
+        var updated = PendingTeardownLedger.RecordAbandonment(
+            Record, priorCompleted: false, step, SampleNow());
+        return new PendingTeardown(updated, Task.WhenAll(Completion, settledWork), _originTicks, _clock);
     }
 
-    /// <param name="remaining">
-    /// The sample the refusal was decided on, so the remaining time in the message
-    /// cannot disagree with it.
+    /// <param name="decision">
+    /// The single-timestamp evaluation the refusal was decided on, so the remaining
+    /// time and pending age in the exception cannot disagree with the decision or
+    /// with each other.
     /// </param>
-    internal CameraTeardownPendingException ToException(TimeSpan remaining)
+    internal CameraTeardownPendingException ToException(PendingTeardownDecision decision)
     {
-        var pendingFor = PendingFor;
         // The exception's Completion is resolved against the registry, not from
         // this entry's snapshot: a step abandoned after this instance was read
         // replaces the entry with a wider composite, and a caller awaiting the
@@ -434,17 +438,12 @@ internal sealed class PendingTeardown
         // back while a thread still holds the old minor is given a different one,
         // which is a different key and therefore no refusal. Saying "replugging
         // never works" there would withhold a recovery that does.
-        //
-        // Round up, so a refusal with 400ms left does not advise waiting "0s".
-        var remainingSec = Math.Max(1, (int)Math.Ceiling(remaining.TotalSeconds));
         return new CameraTeardownPendingException(
-            $"Camera '{DeviceId}' cannot be opened: a previous session's teardown " +
-            $"({string.Join(", ", Steps)}) overran its budget {pendingFor.TotalSeconds:F1}s ago and is " +
-            "still running in the background, holding the device. Await Completion and retry. " +
-            $"Failing that, the refusal lifts on its own in {remainingSec}s and the open is allowed " +
-            "through. Replugging may not clear it: the registration is keyed by device id, and on " +
-            "Windows that id commonly survives a re-enumeration, so the returning camera is refused " +
-            "on arrival.",
-            DeviceId, PendingTeardowns.WhenClearedAsync(DeviceId), pendingFor);
+            PendingTeardownLedger.FormatRefusalMessage(Record, decision),
+            DeviceId,
+            PendingTeardowns.WhenClearedAsync(DeviceId),
+            decision.PendingFor);
     }
+
+    private TimeSpan SampleNow() => _clock.GetElapsedTime(_originTicks, _clock.GetTimestamp());
 }
