@@ -178,9 +178,10 @@ internal sealed class DeviceTrackerResolution
 
     /// <summary>
     /// A matching device became inactive. Releases the connected-latch slot on
-    /// every profile that holds it; for each such profile, keeps the snapshot
-    /// iff that profile's present latch still holds the same id (Bluetooth
-    /// present-not-connected), otherwise releases the slot entirely.
+    /// every profile that holds it (keeping the snapshot iff that profile's
+    /// present latch still holds the same id, Bluetooth present-not-connected,
+    /// otherwise releasing the slot entirely), and refreshes any other profile
+    /// retaining the device snapshot so it reflects the inactive state.
     /// </summary>
     public DeviceTrackerResolution ApplyDisconnected(DeviceInfo device)
     {
@@ -190,14 +191,20 @@ internal sealed class DeviceTrackerResolution
 
         foreach (var profile in _profiles)
         {
-            if (connectedLatch[profile] != device.Id) continue;
-
-            connectedLatch = connectedLatch.SetItem(profile, null);
             var profileDevices = devicesByProfile[profile];
-            devicesByProfile = _presentLatch[profile] == device.Id
-                ? devicesByProfile.SetItem(profile, profileDevices.SetItem(device.Id, device)) // keep snapshot (BT present-not-connected)
-                : devicesByProfile.SetItem(profile, profileDevices.Remove(device.Id));        // no appearance basis; release slot
-            changed = true;
+            if (connectedLatch[profile] == device.Id)
+            {
+                connectedLatch = connectedLatch.SetItem(profile, null);
+                devicesByProfile = _presentLatch[profile] == device.Id
+                    ? devicesByProfile.SetItem(profile, profileDevices.SetItem(device.Id, device)) // keep snapshot (BT present-not-connected)
+                    : devicesByProfile.SetItem(profile, profileDevices.Remove(device.Id));        // no appearance basis; release slot
+                changed = true;
+            }
+            else if (profileDevices.ContainsKey(device.Id) || _presentLatch[profile] == device.Id)
+            {
+                devicesByProfile = devicesByProfile.SetItem(profile, profileDevices.SetItem(device.Id, device));
+                changed = true;
+            }
         }
 
         return changed ? With(devicesByProfile: devicesByProfile, connectedLatch: connectedLatch) : this;

@@ -63,12 +63,13 @@ public class DeviceTrackerResolutionPropertyTests
         };
 
         var id = op.UseLowerCase ? baseId.ToLowerInvariant() : baseId;
+        var isActive = op.Kind != OpKind.Disconnected && op.IsActive;
         return new DeviceInfo
         {
             Id = id,
             Name = $"Dev{op.DeviceIndex}-v{op.NameVariant}",
             Category = category,
-            IsActive = op.IsActive,
+            IsActive = isActive,
             VendorId = new HardwareId((ushort)vid),
             ProductId = new HardwareId((ushort)pid),
         };
@@ -114,6 +115,7 @@ public class DeviceTrackerResolutionPropertyTests
 
         var disappearedIds = new HashSet<DeviceId>();
         var disconnectedIds = new HashSet<DeviceId>();
+        var disconnectedInactiveIds = new HashSet<DeviceId>();
         var connectedSlotCandidates = new HashSet<DeviceId>();
 
         var initialResolved = state.Resolve();
@@ -134,7 +136,11 @@ public class DeviceTrackerResolutionPropertyTests
             {
                 case OpKind.Appeared:
                     if (matchesAny)
+                    {
                         disappearedIds.Remove(id);
+                        if (device.IsActive)
+                            disconnectedInactiveIds.Remove(id);
+                    }
                     break;
 
                 case OpKind.Connected:
@@ -142,6 +148,7 @@ public class DeviceTrackerResolutionPropertyTests
                     {
                         disappearedIds.Remove(id);
                         disconnectedIds.Remove(id);
+                        disconnectedInactiveIds.Remove(id);
                         connectedSlotCandidates.Add(id);
                     }
                     break;
@@ -150,9 +157,10 @@ public class DeviceTrackerResolutionPropertyTests
                     if (matchesAny)
                     {
                         disappearedIds.Remove(id);
-                        if (op.IsActive)
+                        if (device.IsActive)
                         {
                             disconnectedIds.Remove(id);
+                            disconnectedInactiveIds.Remove(id);
                             connectedSlotCandidates.Add(id);
                         }
                     }
@@ -160,18 +168,23 @@ public class DeviceTrackerResolutionPropertyTests
 
                 case OpKind.Disconnected:
                     disconnectedIds.Add(id);
+                    disconnectedInactiveIds.Add(id);
                     connectedSlotCandidates.Remove(id);
                     break;
 
                 case OpKind.Disappeared:
                     disappearedIds.Add(id);
                     disconnectedIds.Remove(id);
+                    disconnectedInactiveIds.Remove(id);
                     connectedSlotCandidates.Remove(id);
                     break;
 
                 case OpKind.PropertyChanged:
-                    if (op.IsActive)
+                    if (device.IsActive)
+                    {
                         disconnectedIds.Remove(id);
+                        disconnectedInactiveIds.Remove(id);
+                    }
                     break;
             }
 
@@ -191,6 +204,12 @@ public class DeviceTrackerResolutionPropertyTests
                     Assert.True(
                         connectedSlotCandidates.Contains(rd.Id),
                         $"Step {step} ({op}): device {rd.Id} resolved as Active without a connected latch candidate.");
+                }
+                else if (resolved.ActivityStatus == DeviceActivityStatus.Present && disconnectedInactiveIds.Contains(rd.Id))
+                {
+                    Assert.False(
+                        rd.IsActive,
+                        $"Step {step} ({op}): disconnected device {rd.Id} resolved as Present with stale IsActive=true on profile {resolved.ActiveProfile?.Name}.");
                 }
             }
 
@@ -305,5 +324,40 @@ public class DeviceTrackerResolutionPropertyTests
         Assert.Equal(DeviceActivityStatus.Absent, resolved.ActivityStatus);
         Assert.Null(resolved.Device);
         Assert.Null(resolved.ActiveProfile);
+    }
+
+    [Fact]
+    public void ApplyDisconnected_UpdatesSnapshotOnPresentOnlyOverlappingProfile()
+    {
+        // Overlapping profiles: Y takes a's present slot, so X lands in b's present slot
+        // (with IsActive = true) and a's connected slot. Disconnecting X releases a's
+        // connected slot and must also refresh b's present-only snapshot so IsActive is false.
+        var a = new DeviceProfile(new DeviceFilter().OfCategory(DeviceCategory.Usb), "a");
+        var b = new DeviceProfile(new DeviceFilter().OfCategory(DeviceCategory.Usb), "b");
+
+        var x = new DeviceInfo
+        {
+            Id = "USB\\VID_046D&PID_C52B\\X",
+            Name = "X",
+            Category = DeviceCategory.Usb,
+            IsActive = true,
+            VendorId = new HardwareId(0x046D),
+            ProductId = new HardwareId(0xC52B),
+        };
+        var y = x with { Id = "USB\\VID_046D&PID_C52B\\Y", Name = "Y", IsActive = false };
+
+        var resolved = DeviceTrackerResolution.Create([a, b])
+            .ApplyAppeared(y)                            // a's present slot
+            .ApplyAppeared(x)                            // b's present slot (IsActive = true)
+            .ApplyConnected(x)                           // a's connected slot
+            .ApplyDisconnected(x with { IsActive = false })
+            .ApplyDisappeared(y)                         // b's present slot for X now resolves
+            .Resolve();
+
+        Assert.Equal(DeviceActivityStatus.Present, resolved.ActivityStatus);
+        Assert.NotNull(resolved.Device);
+        Assert.Equal(x.Id, resolved.Device.Id);
+        Assert.False(resolved.Device.IsActive);
+        Assert.Same(b, resolved.ActiveProfile);
     }
 }
