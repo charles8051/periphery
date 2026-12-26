@@ -129,6 +129,89 @@ public sealed class BufferExhaustionTests
         await session.StopCaptureAsync();
     }
 
+    /// <summary>
+    /// Regression for issue #369: returning frames when no producer is waiting
+    /// must not accumulate stale permits that cause <c>WaitForReturnAsync</c> to
+    /// complete synchronously on an empty pool and drop the frame instead of
+    /// stalling under <see cref="BufferExhaustionPolicy.StallProducer"/>.
+    /// </summary>
+    [Fact]
+    public async Task StallProducer_StallsInsteadOfDropping_AfterPriorReturnsWhenAllBuffersHeld()
+    {
+        var clock = new TimestampReportingFakeTimeProvider();
+        using var stallListener = clock.ProducerParked(out var parked);
+        using var durationListener = TestHelpers.FirstMeasurement<double>(
+            "periphery.camera.producer_stall_ms", out var stallEnded);
+        var stalledFor = TimeSpan.FromMilliseconds(150);
+
+        using var frameGate = new SemaphoreSlim(0);
+        await using var backend = new InMemoryCameraBackend
+        {
+            MaxFrames = 9,
+            FrameFactory = spec =>
+            {
+                if (!frameGate.Wait(Patience))
+                    throw new TimeoutException(
+                        $"The producer waited {Patience.TotalSeconds:F0}s for the test to release "
+                            + $"frame {spec.FrameIndex}.");
+                return CameraFramePatterns.FrameIndexConstant(spec);
+            },
+        };
+
+        // Pool size = BufferCount(1) + QueueDepth(1) + spare(1) = 3.
+        await using var session = await CameraTestHarness.OpenSessionAsync(
+            backend,
+            options: new CameraSessionOptions(
+                BufferCount: 1, QueueDepth: 1,
+                ExhaustionPolicy: BufferExhaustionPolicy.StallProducer),
+            timeProvider: clock);
+
+        await session.StartCaptureAsync();
+
+        // Deliver and return 5 frames while nobody is waiting on the pool.
+        for (int i = 1; i <= 5; i++)
+        {
+            frameGate.Release();
+            using var prior = await session.ReadFrameAsync();
+            AssertEveryByteIs(i, prior);
+        }
+
+        // Hold 2 buffers (frames 6 and 7).
+        frameGate.Release();
+        var held6 = await session.ReadFrameAsync();
+        AssertEveryByteIs(6, held6);
+        frameGate.Release();
+        using var held7 = await session.ReadFrameAsync();
+        AssertEveryByteIs(7, held7);
+
+        // Frame 8 fills the queue (pool is now empty: 2 held + 1 queued).
+        // Frame 9 must stall waiting for a buffer return rather than dropping.
+        frameGate.Release(2);
+        await parked.WaitAsync(Patience);
+
+        Assert.Equal(1, session.Metrics.ProducerStalls);
+        Assert.Equal(0, session.Metrics.FramesDropped);
+
+        // Advance the clock while parked, then return one buffer so frame 9 proceeds.
+        clock.Advance(stalledFor);
+        held6.Dispose();
+
+        await stallEnded.WaitAsync(Patience);
+        Assert.Equal(0, session.Metrics.FramesDropped);
+        Assert.Equal(stalledFor, session.Metrics.ProducerStallTime);
+
+        // Drain frames 8 and 9 and verify zero drops and intact ordering.
+        using var f8 = await session.ReadFrameAsync();
+        AssertEveryByteIs(8, f8);
+
+        await backend.ReadHangReached.WaitAsync(Patience);
+        using var f9 = await session.ReadFrameAsync();
+        AssertEveryByteIs(9, f9);
+        Assert.Equal(0, session.Metrics.FramesDropped);
+
+        await session.StopCaptureAsync();
+    }
+
     // ── The regression that would kill a session ───────────────────────
 
     /// <summary>
