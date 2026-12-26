@@ -82,4 +82,164 @@ public class Stm32DfuPlanTests
         Assert.DoesNotContain(steps, s => s is DfuStep.MassErase);
         Assert.DoesNotContain(steps, s => s is DfuStep.Leave);
     }
+
+    [Fact]
+    public void Plan_accepts_segment_filling_all_valid_ushort_block_numbers()
+    {
+        var image = FirmwareImage.FromBytes(0x08000000, new byte[Stm32DfuPlan.MaxBlocksPerSegment]);
+
+        var steps = Stm32DfuPlan.Plan(
+            image,
+            transferSize: 1,
+            FlashOptions.Default with { Erase = EraseMode.None, Verify = false, LeaveAfterFlash = false });
+
+        var writes = steps.OfType<DfuStep.WriteBlock>().ToArray();
+        Assert.Equal(Stm32DfuPlan.MaxBlocksPerSegment, writes.Length);
+        Assert.Equal((ushort)2, writes[0].BlockNum);
+        Assert.Equal(ushort.MaxValue, writes[^1].BlockNum);
+    }
+
+    [Fact]
+    public void Plan_rejects_segment_whose_block_count_overflows_ushort()
+    {
+        var image = FirmwareImage.FromBytes(0x08000000, new byte[Stm32DfuPlan.MaxBlocksPerSegment + 1]);
+
+        var ex = Assert.Throws<Stm32DfuException>(() =>
+            Stm32DfuPlan.Plan(
+                image,
+                transferSize: 1,
+                FlashOptions.Default with { Erase = EraseMode.None, Verify = false, LeaveAfterFlash = false }));
+
+        Assert.Contains("wBlockNum", ex.Message);
+    }
+
+    [Fact]
+    public void Plan_does_not_treat_empty_flash_base_segment_as_valid_jump_target()
+    {
+        var image = FirmwareImage.FromSegments(new[]
+        {
+            new FirmwareSegment(0x08000000, System.Array.Empty<byte>()),
+            new FirmwareSegment(0x08004000, new byte[16]),
+        });
+
+        var ex = Assert.Throws<Stm32DfuException>(() =>
+            Stm32DfuPlan.Plan(image, transferSize: 2048, FlashOptions.Default));
+
+        Assert.Contains("0x08000000", ex.Message);
+        Assert.Contains("JumpAddress", ex.Message);
+        Assert.Contains("LeaveAfterFlash", ex.Message);
+    }
+
+    [Fact]
+    public void Plan_emits_null_jump_address_when_all_segments_are_empty()
+    {
+        var image = FirmwareImage.FromSegments(new[]
+        {
+            new FirmwareSegment(0x08000000, System.Array.Empty<byte>()),
+        });
+
+        var steps = Stm32DfuPlan.Plan(image, transferSize: 2048, FlashOptions.Default);
+
+        var leave = Assert.IsType<DfuStep.Leave>(steps[^1]);
+        Assert.Null(leave.JumpAddress);
+    }
+
+    [Fact]
+    public void Plan_prefers_internal_flash_segment_over_auxiliary_low_address_segment()
+    {
+        var image = FirmwareImage.FromSegments(new[]
+        {
+            new FirmwareSegment(0x00200000, new byte[16]),
+            new FirmwareSegment(0x08000000, new byte[16]),
+            new FirmwareSegment(0x08010000, new byte[16]),
+        });
+
+        var steps = Stm32DfuPlan.Plan(image, transferSize: 2048, FlashOptions.Default);
+
+        var leave = Assert.IsType<DfuStep.Leave>(steps[^1]);
+        Assert.Equal(Stm32DfuPlan.FlashBase, leave.JumpAddress);
+    }
+
+    [Fact]
+    public void Plan_rejects_sparse_multi_segment_image_without_flash_base_when_jump_address_unset()
+    {
+        var image = FirmwareImage.FromSegments(new[]
+        {
+            new FirmwareSegment(0x08002000, new byte[16]),
+            new FirmwareSegment(0x08004000, new byte[16]),
+        });
+
+        var ex = Assert.Throws<Stm32DfuException>(() =>
+            Stm32DfuPlan.Plan(image, transferSize: 2048, FlashOptions.Default));
+
+        Assert.Contains("0x08000000", ex.Message);
+        Assert.Contains("JumpAddress", ex.Message);
+        Assert.Contains("LeaveAfterFlash", ex.Message);
+    }
+
+    [Fact]
+    public void Plan_uses_explicit_jump_address_for_sparse_multi_segment_image()
+    {
+        var image = FirmwareImage.FromSegments(new[]
+        {
+            new FirmwareSegment(0x08002000, new byte[16]),
+            new FirmwareSegment(0x08004000, new byte[16]),
+        });
+
+        var steps = Stm32DfuPlan.Plan(
+            image,
+            transferSize: 2048,
+            FlashOptions.Default with { JumpAddress = 0x08004000u });
+
+        var leave = Assert.IsType<DfuStep.Leave>(steps[^1]);
+        Assert.Equal(0x08004000u, leave.JumpAddress);
+    }
+
+    [Fact]
+    public void Plan_allows_sparse_multi_segment_image_when_leave_after_flash_is_disabled()
+    {
+        var image = FirmwareImage.FromSegments(new[]
+        {
+            new FirmwareSegment(0x08002000, new byte[16]),
+            new FirmwareSegment(0x08004000, new byte[16]),
+        });
+
+        var steps = Stm32DfuPlan.Plan(
+            image,
+            transferSize: 2048,
+            FlashOptions.Default with { LeaveAfterFlash = false });
+
+        Assert.DoesNotContain(steps, s => s is DfuStep.Leave);
+    }
+
+    [Theory]
+    [InlineData(0x08004000u)]
+    [InlineData(0x20000000u)]
+    public void Plan_rejects_single_non_empty_segment_outside_flash_base_without_explicit_jump_address(uint address)
+    {
+        var image = FirmwareImage.FromSegments(new[]
+        {
+            new FirmwareSegment(0x08000000, System.Array.Empty<byte>()),
+            new FirmwareSegment(address, new byte[16]),
+        });
+
+        var ex = Assert.Throws<Stm32DfuException>(() =>
+            Stm32DfuPlan.Plan(image, transferSize: 2048, FlashOptions.Default));
+
+        Assert.Contains("0x08000000", ex.Message);
+        Assert.Contains("JumpAddress", ex.Message);
+        Assert.Contains("LeaveAfterFlash", ex.Message);
+
+        var explicitLeave = Stm32DfuPlan.Plan(
+            image,
+            transferSize: 2048,
+            FlashOptions.Default with { JumpAddress = address });
+        Assert.Equal(address, Assert.IsType<DfuStep.Leave>(explicitLeave[^1]).JumpAddress);
+
+        var noLeave = Stm32DfuPlan.Plan(
+            image,
+            transferSize: 2048,
+            FlashOptions.Default with { LeaveAfterFlash = false });
+        Assert.DoesNotContain(noLeave, s => s is DfuStep.Leave);
+    }
 }

@@ -36,6 +36,9 @@ internal abstract record DfuStep
     /// </summary>
     public sealed record Verify(uint Address, ReadOnlyMemory<byte> Expected) : DfuStep;
 
-    /// <summary>Leave DFU and jump to the application at <paramref name="JumpAddress"/>.</summary>
-    public sealed record Leave(uint JumpAddress) : DfuStep;
+    /// <summary>
+    /// Leave DFU and, when <paramref name="JumpAddress"/> is specified, set the address pointer
+    /// to that entry address before manifesting.
+    /// </summary>
+    public sealed record Leave(uint? JumpAddress) : DfuStep;
 }

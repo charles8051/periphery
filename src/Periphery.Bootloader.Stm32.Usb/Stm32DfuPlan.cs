@@ -3,7 +3,6 @@
 
 using System;
 using System.Collections.Immutable;
-using System.Linq;
 using Periphery.Firmware;
 
 namespace Periphery.Bootloader.Stm32.Usb;
@@ -19,6 +18,17 @@ namespace Periphery.Bootloader.Stm32.Usb;
 /// </remarks>
 internal static class Stm32DfuPlan
 {
+    /// <summary>Base of STM32 internal flash (matching <c>Stm32SerialPlan.FlashBase</c>).</summary>
+    internal const uint FlashBase = 0x08000000u;
+
+    private const ushort FirstDataBlock = 2; // wBlockNum 0/1 are reserved; data blocks start at 2 (AN3156 §5.1)
+
+    /// <summary>
+    /// Maximum data blocks per segment so <c>wBlockNum</c> stays within <see cref="ushort"/>
+    /// (blocks <c>2..65535</c> inclusive).
+    /// </summary>
+    internal const int MaxBlocksPerSegment = ushort.MaxValue - FirstDataBlock + 1;
+
     public static ImmutableArray<DfuStep> Plan(FirmwareImage image, int transferSize, FlashOptions options)
     {
         ArgumentNullException.ThrowIfNull(image);
@@ -35,16 +45,21 @@ internal static class Stm32DfuPlan
             if (segment.Data.Length == 0)
                 continue;
 
+            long blockCount = ((long)segment.Data.Length + transferSize - 1) / transferSize;
+            if (blockCount > MaxBlocksPerSegment)
+                throw new Stm32DfuException(
+                    $"segment at 0x{segment.Address:X8} requires {blockCount} blocks at transfer size " +
+                    $"{transferSize}, exceeding the DFU wBlockNum limit of {MaxBlocksPerSegment} blocks.");
+
             // Each segment is written at its own absolute address (Intel HEX carries them; a
             // raw binary was placed at its base when loaded). The planner never overrides them.
             steps.Add(new DfuStep.SetAddress(segment.Address));
 
-            ushort block = 2; // wBlockNum 0/1 are reserved; data blocks start at 2 (AN3156 §5.1)
-            for (int offset = 0; offset < segment.Data.Length; offset += transferSize)
+            int blockIndex = 0;
+            for (int offset = 0; offset < segment.Data.Length; offset += transferSize, blockIndex++)
             {
                 int length = Math.Min(transferSize, segment.Data.Length - offset);
-                steps.Add(new DfuStep.WriteBlock(block, segment.Data.Slice(offset, length)));
-                block++;
+                steps.Add(new DfuStep.WriteBlock((ushort)(FirstDataBlock + blockIndex), segment.Data.Slice(offset, length)));
             }
         }
 
@@ -59,13 +74,44 @@ internal static class Stm32DfuPlan
 
         if (options.LeaveAfterFlash)
         {
-            // Jump to the application's lowest address (its vector table / entry point).
-            uint jump = image.Segments.IsDefaultOrEmpty
-                ? 0x08000000u
-                : image.Segments.Min(s => s.Address);
-            steps.Add(new DfuStep.Leave(jump));
+            // FirmwareImage carries segments without a separate entry point, and AN3156 section 5.5
+            // Leave targets the Cortex-M vector-table base in internal flash (matching Stm32SerialPlan).
+            steps.Add(new DfuStep.Leave(SelectJumpAddress(image, options)));
         }
 
         return steps.ToImmutable();
+    }
+
+    // Prefer an explicit FlashOptions.JumpAddress. Otherwise skip empty segments so we never
+    // SetAddress to one or jump into erased flash. Only infer the canonical STM32 internal flash
+    // base (0x08000000) when a non-empty segment starts there; reject any non-empty image without
+    // a segment at FlashBase rather than guessing a vector-table address (even a single RAM or
+    // offset segment may not be a valid boot target).
+    private static uint? SelectJumpAddress(FirmwareImage image, FlashOptions options)
+    {
+        if (options.JumpAddress is { } explicitAddress)
+            return explicitAddress;
+
+        if (image.Segments.IsDefaultOrEmpty)
+            return null;
+
+        bool hasNonEmpty = false;
+        foreach (var segment in image.Segments)
+        {
+            if (segment.Data.Length == 0)
+                continue;
+
+            hasNonEmpty = true;
+            if (segment.Address == FlashBase)
+                return FlashBase;
+        }
+
+        if (!hasNonEmpty)
+            return null;
+
+        throw new Stm32DfuException(
+            $"no non-empty segment starts at STM32 flash base 0x{FlashBase:X8}, so the application " +
+            "vector-table jump target cannot be inferred safely. Set FlashOptions.JumpAddress " +
+            "explicitly or disable FlashOptions.LeaveAfterFlash.");
     }
 }

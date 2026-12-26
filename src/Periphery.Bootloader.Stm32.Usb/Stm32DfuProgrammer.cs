@@ -25,19 +25,32 @@ public sealed class Stm32DfuProgrammer : IFirmwareProgrammer
 {
     private const int FallbackTransferSize = 1024;
 
+    /// <summary>Elapsed-time ceiling while a device remains in <see cref="DfuState.DfuDnbusy"/>.</summary>
+    internal static readonly TimeSpan MaxBusyWait = TimeSpan.FromSeconds(30);
+
+    /// <summary>Consecutive zero-timeout <see cref="DfuState.DfuDnbusy"/> polls allowed before failing.</summary>
+    internal const int MaxZeroTimeoutPolls = 100;
+
     private readonly UsbDevice? _usb;            // null in unit tests (transport injected)
     private readonly IStm32DfuTransport _transport;
     private readonly int _transferSize;
     private readonly string? _bootloaderVersion;
+    private readonly TimeProvider _timeProvider;
 
     private Stm32DfuProgrammer(
-        DeviceInfo device, UsbDevice? usb, IStm32DfuTransport transport, int transferSize, string? bootloaderVersion)
+        DeviceInfo device,
+        UsbDevice? usb,
+        IStm32DfuTransport transport,
+        int transferSize,
+        string? bootloaderVersion,
+        TimeProvider? timeProvider)
     {
         Device = device;
         _usb = usb;
         _transport = transport;
         _transferSize = transferSize;
         _bootloaderVersion = bootloaderVersion;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     /// <inheritdoc />
@@ -51,8 +64,12 @@ public sealed class Stm32DfuProgrammer : IFirmwareProgrammer
 
     /// <summary>Test factory: drives the shell against a fake transport, no hardware.</summary>
     internal static Stm32DfuProgrammer CreateForTest(
-        DeviceInfo device, IStm32DfuTransport transport, int transferSize, string? bootloaderVersion = null)
-        => new(device, usb: null, transport, transferSize, bootloaderVersion);
+        DeviceInfo device,
+        IStm32DfuTransport transport,
+        int transferSize,
+        string? bootloaderVersion = null,
+        TimeProvider? timeProvider = null)
+        => new(device, usb: null, transport, transferSize, bootloaderVersion, timeProvider);
 
     /// <summary>
     /// Opens the STM32 DFU device, reads its bootloader version and DFU transfer size, and
@@ -68,7 +85,7 @@ public sealed class Stm32DfuProgrammer : IFirmwareProgrammer
             string version = FormatBootloaderVersion(usb.Descriptor.DeviceVersion);
             int transferSize = await ProbeTransferSizeAsync(usb, ct).ConfigureAwait(false);
             var transport = new UsbStm32DfuTransport(usb, interfaceNumber);
-            var programmer = new Stm32DfuProgrammer(device, usb, transport, transferSize, version);
+            var programmer = new Stm32DfuProgrammer(device, usb, transport, transferSize, version, timeProvider: null);
             await programmer.EnsureIdleAsync(ct).ConfigureAwait(false);
             return programmer;
         }
@@ -137,9 +154,9 @@ public sealed class Stm32DfuProgrammer : IFirmwareProgrammer
                         await VerifySegmentAsync(verify.Address, verify.Expected, ct).ConfigureAwait(false);
                         break;
 
-                    case DfuStep.Leave:
+                    case DfuStep.Leave leave:
                         progress?.Report(new FlashProgress(FlashPhase.Leaving, total, total));
-                        await LeaveInternalAsync(ct).ConfigureAwait(false);
+                        await LeaveInternalAsync(leave.JumpAddress, ct).ConfigureAwait(false);
                         break;
                 }
             }
@@ -155,10 +172,14 @@ public sealed class Stm32DfuProgrammer : IFirmwareProgrammer
         {
             return FlashResult.Fail(ex);
         }
+        catch (UsbException ex)
+        {
+            return FlashResult.Fail(ex);
+        }
     }
 
     /// <inheritdoc />
-    public Task LeaveAsync(CancellationToken ct = default) => LeaveInternalAsync(ct);
+    public Task LeaveAsync(CancellationToken ct = default) => LeaveInternalAsync(jumpAddress: null, ct);
 
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
@@ -193,20 +214,51 @@ public sealed class Stm32DfuProgrammer : IFirmwareProgrammer
     private Task CommandAndWaitAsync(Stm32DfuCommand command, CancellationToken ct)
         => DownloadAndWaitAsync(blockNum: 0, command.Encode(), ct);
 
-    // A DNLOAD does nothing until GETSTATUS triggers it; the device reports dfuDNBUSY +
-    // bwPollTimeout. Wait that long, then a second GETSTATUS confirms completion or reports
-    // the error (AN3156 §5.1).
+    // A DNLOAD does nothing until GETSTATUS triggers it; while the device reports dfuDNBUSY, wait
+    // bwPollTimeout and poll GETSTATUS again until it leaves dfuDNBUSY or reports an error
+    // (AN3156 §5.1). Bounded by elapsed time (so slow 1 ms polls still succeed) plus a consecutive
+    // zero-timeout cap (so a stuck 0 ms spinner fails loudly instead of looping forever).
     private async Task DownloadAndWaitAsync(ushort blockNum, ReadOnlyMemory<byte> data, CancellationToken ct)
     {
         await _transport.DownloadAsync(blockNum, data, ct).ConfigureAwait(false);
 
-        var busy = await _transport.GetStatusAsync(ct).ConfigureAwait(false);
-        ThrowIfError(busy);
+        long started = _timeProvider.GetTimestamp();
+        int zeroTimeoutPolls = 0;
+        for (int poll = 1; ; poll++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var status = await _transport.GetStatusAsync(ct).ConfigureAwait(false);
+            ThrowIfError(status);
 
-        await Task.Delay(busy.PollTimeout, ct).ConfigureAwait(false);
+            if (status.State != DfuState.DfuDnbusy)
+                return;
 
-        var done = await _transport.GetStatusAsync(ct).ConfigureAwait(false);
-        ThrowIfError(done);
+            TimeSpan elapsed = _timeProvider.GetElapsedTime(started);
+            TimeSpan remaining = MaxBusyWait - elapsed;
+            if (remaining <= TimeSpan.Zero)
+                throw new Stm32DfuException(
+                    $"device stayed in dfuDNBUSY for {elapsed} after {poll} GETSTATUS polls " +
+                    $"(limit {MaxBusyWait}, block {blockNum}).",
+                    status);
+
+            if (status.PollTimeout <= TimeSpan.Zero)
+            {
+                zeroTimeoutPolls++;
+                if (zeroTimeoutPolls >= MaxZeroTimeoutPolls)
+                    throw new Stm32DfuException(
+                        $"device stayed in dfuDNBUSY after {zeroTimeoutPolls} consecutive zero-timeout " +
+                        $"GETSTATUS polls (block {blockNum}).",
+                        status);
+            }
+            else
+            {
+                zeroTimeoutPolls = 0;
+            }
+
+            TimeSpan delay = status.PollTimeout > remaining ? remaining : status.PollTimeout;
+            if (delay > TimeSpan.Zero)
+                await Task.Delay(delay, _timeProvider, ct).ConfigureAwait(false);
+        }
     }
 
     // Read a segment back via DFU_UPLOAD and compare to what we wrote (AN3156 §5.2). Mirrors
@@ -258,8 +310,13 @@ public sealed class Stm32DfuProgrammer : IFirmwareProgrammer
             "(read-back mismatch — the write did not land correctly).");
     }
 
-    private async Task LeaveInternalAsync(CancellationToken ct)
+    private async Task LeaveInternalAsync(uint? jumpAddress, CancellationToken ct)
     {
+        // Point the address pointer at the planned entry address (the lowest segment / vector table)
+        // before manifesting so multi-segment images do not jump to the last written/verified segment.
+        if (jumpAddress is { } address)
+            await CommandAndWaitAsync(new Stm32DfuCommand.SetAddress(address), ct).ConfigureAwait(false);
+
         // Leave = a zero-length DNLOAD, then GETSTATUS triggers manifestation, after which the
         // device resets and detaches (AN3156 §5.5). Once it drops, EITHER transfer can fail with
         // a transport error (e.g. a raw UsbException, "WinUSB control transfer failed") — that is

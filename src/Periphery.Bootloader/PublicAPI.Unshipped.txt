@@ -1,1 +1,3 @@
 #nullable enable
+Periphery.Bootloader.FlashOptions.JumpAddress.get -> uint?
+Periphery.Bootloader.FlashOptions.JumpAddress.init -> void
