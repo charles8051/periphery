@@ -167,7 +167,7 @@ public static partial class BootloaderEntryOrchestrator
     // alternative there is refusing to flash at all on a platform that reports no port. It carries
     // the original hazard, and it is the narrowest place left to carry it: one board of a model on
     // the bus is the case it is still correct for.
-    private static BootloaderEntryOptions WithApplicationFilter(BootloaderEntryOptions options, DeviceInfo applicationDevice)
+    internal static BootloaderEntryOptions WithApplicationFilter(BootloaderEntryOptions options, DeviceInfo applicationDevice)
     {
         if (options.ApplicationFilter is not null)
             return options;

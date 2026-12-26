@@ -22,4 +22,8 @@
     <ProjectReference Include="..\Periphery.Firmware\Periphery.Firmware.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="Periphery.Bootloader.Tests" />
+  </ItemGroup>
+
 </Project>
