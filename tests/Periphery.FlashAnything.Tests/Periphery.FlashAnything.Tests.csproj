@@ -29,6 +29,7 @@
     <ProjectReference Include="..\..\src\Periphery.Firmware\Periphery.Firmware.csproj" />
     <ProjectReference Include="..\..\src\Periphery.Bootloader\Periphery.Bootloader.csproj" />
     <ProjectReference Include="..\..\src\Periphery.FlashAnything\Periphery.FlashAnything.csproj" />
+    <ProjectReference Include="..\..\src\Periphery.FlashAnything.Gui.Core\Periphery.FlashAnything.Gui.Core.csproj" />
   </ItemGroup>
 
 </Project>

@@ -89,7 +89,7 @@ public class ProbeDetectionOwnershipTests
             await ArmAsync(rig, fw);
             await rig.Probes.StepAsync(2);
 
-            Assert.Equal(1, ServiceInternals.ProbeLoopCount(rig.Svc));
+            Assert.Equal(1, rig.Svc.ProbeLoopCount);
             Assert.Equal(3, Volatile.Read(ref rig.Provider.Opens));
         }
         finally { File.Delete(fw); }

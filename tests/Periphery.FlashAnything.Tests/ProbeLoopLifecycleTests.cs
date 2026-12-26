@@ -143,7 +143,7 @@ public class ProbeLoopLifecycleTests
             await rig.Svc.DispatchAsync(new AppIntent.ArmAutoflash(Passive, FlashOptions.Default, [new SerialPortName("COM7")]));
 
             Assert.NotNull(rig.Svc.State.Autoflash);
-            Assert.Equal(0, ServiceInternals.ProbeLoopCount(rig.Svc));
+            Assert.Equal(0, rig.Svc.ProbeLoopCount);
         }
         finally { File.Delete(fw); }
     }
