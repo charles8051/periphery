@@ -1,7 +1,6 @@
 // Copyright 2026 Charles Lee
 // SPDX-License-Identifier: AGPL-3.0-only
 
-using System.Collections.Concurrent;
 using Microsoft.Extensions.Logging;
 using Periphery.Camera.Core;
 
@@ -109,7 +108,8 @@ namespace Periphery.Camera.Internal;
 /// </remarks>
 internal static partial class PendingTeardowns
 {
-    private static readonly ConcurrentDictionary<string, PendingTeardown> s_pending =
+    private static readonly object s_gate = new();
+    private static readonly Dictionary<string, DeviceState> s_pending =
         new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
@@ -154,51 +154,119 @@ internal static partial class PendingTeardowns
     internal static readonly TimeSpan RefusalCeiling = PendingTeardownPolicy.Default.RefusalCeiling;
 
     /// <summary>Devices with at least one abandoned teardown step still running.</summary>
-    internal static int Count => s_pending.Count;
+    internal static int Count
+    {
+        get
+        {
+            lock (s_gate)
+                return s_pending.Count;
+        }
+    }
 
     /// <summary>
     /// Records <paramref name="work"/> as an abandoned teardown step on
     /// <paramref name="deviceId"/>. A device that already has one pending gains a
-    /// second step; the device clears when every registered step has completed.
+    /// second active item; completed items are pruned under the registry lock and
+    /// the device clears when every active step has completed.
     /// </summary>
     internal static PendingTeardown Register(string deviceId, string step, Task work, TimeProvider clock)
     {
         var settled = Settle(work);
-        var entry = s_pending.AddOrUpdate(
-            deviceId,
-            _ => NewEntry(deviceId, step, settled, clock),
-            (_, existing) => existing.With(step, settled, clock));
+        if (settled.IsCompleted)
+        {
+            long originTicks = clock.GetTimestamp();
+            var record = PendingTeardownLedger.Start(deviceId, step, TimeSpan.Zero);
+            return new PendingTeardown(record, settled, originTicks, clock);
+        }
 
-        // Remove the entry once its composite completes, and only if it is still
-        // the entry registered here. A later Register on the same device replaces
-        // the value with a wider composite, which removes itself in turn; this
-        // continuation then finds a different value and leaves it alone.
-        entry.Completion.ContinueWith(
-            static (_, state) =>
+        DeviceState state;
+        ActiveItem item;
+        PendingTeardown snapshot;
+        TaskCompletionSource? expiredSignal = null;
+
+        lock (s_gate)
+        {
+            // Prune completed entries first so a dead teardown's FirstAbandonedAt,
+            // steps, and clock are never inherited by a new registration.
+            if (s_pending.TryGetValue(deviceId, out var existing) && existing.PruneCompleted())
             {
-                var (id, e) = ((string, PendingTeardown))state!;
-                s_pending.TryRemove(new KeyValuePair<string, PendingTeardown>(id, e));
+                state = existing;
+                item = new ActiveItem(step, settled, state.SampleElapsed());
+                state.Append(item);
+            }
+            else
+            {
+                if (existing is not null)
+                    expiredSignal = existing.Cleared;
+
+                long originTicks = clock.GetTimestamp();
+                item = new ActiveItem(step, settled, TimeSpan.Zero);
+                state = new DeviceState(deviceId, clock, originTicks, item);
+                s_pending[deviceId] = state;
+            }
+
+            snapshot = state.Snapshot;
+        }
+
+        // Complete any superseded state's signal outside the lock.
+        expiredSignal?.TrySetResult();
+
+        // When this individual work completes, remove it under s_gate and recompute
+        // FirstAbandonedAt from the remaining live items (or remove the device).
+        settled.ContinueWith(
+            static (_, raw) =>
+            {
+                var (id, owner, finished) = ((string, DeviceState, ActiveItem))raw!;
+                TaskCompletionSource? cleared = null;
+
+                lock (s_gate)
+                {
+                    if (!s_pending.TryGetValue(id, out var current) || !ReferenceEquals(current, owner))
+                        return;
+
+                    if (!owner.Remove(finished))
+                    {
+                        s_pending.Remove(id);
+                        cleared = owner.Cleared;
+                    }
+                }
+
+                // Signal waiters outside the lock so continuations never run under s_gate.
+                cleared?.TrySetResult();
             },
-            (deviceId, entry),
+            (deviceId, state, item),
             CancellationToken.None,
             TaskContinuationOptions.ExecuteSynchronously,
             TaskScheduler.Default);
 
-        return entry;
+        return snapshot;
     }
 
-    // Anchor each fresh entry to a single clock origin so elapsed offsets start at
-    // zero and cannot drift between FirstAbandonedAt and LastAbandonedAt.
-    internal static PendingTeardown NewEntry(string deviceId, string step, Task settled, TimeProvider clock)
+    /// <summary>The pending teardown snapshot on <paramref name="deviceId"/>, or null when none is active.</summary>
+    internal static PendingTeardown? Find(string deviceId)
     {
-        long originTicks = clock.GetTimestamp();
-        var record = PendingTeardownLedger.Start(deviceId, step, TimeSpan.Zero);
-        return new PendingTeardown(record, settled, originTicks, clock);
-    }
+        PendingTeardown? snapshot = null;
+        TaskCompletionSource? cleared = null;
 
-    /// <summary>The pending teardown on <paramref name="deviceId"/>, or null when none is.</summary>
-    internal static PendingTeardown? Find(string deviceId) =>
-        s_pending.TryGetValue(deviceId, out var entry) && !entry.Completion.IsCompleted ? entry : null;
+        lock (s_gate)
+        {
+            if (s_pending.TryGetValue(deviceId, out var state))
+            {
+                if (state.PruneCompleted())
+                {
+                    snapshot = state.Snapshot;
+                }
+                else
+                {
+                    s_pending.Remove(deviceId);
+                    cleared = state.Cleared;
+                }
+            }
+        }
+
+        cleared?.TrySetResult();
+        return snapshot;
+    }
 
     /// <summary>
     /// Refuses an open on a device whose previous teardown has not finished, for
@@ -275,24 +343,89 @@ internal static partial class PendingTeardowns
     /// Completes when the device has no abandoned teardown step still running.
     /// </summary>
     /// <remarks>
-    /// Re-reads the registry each loop rather than awaiting a single snapshot,
-    /// so a step registered after the one being awaited is picked up too. A
-    /// second step can register while the first is in flight — stop abandoned,
-    /// then producer-exit abandoned — and each abandonment replaces the entry
-    /// with a wider composite. Awaiting the entry captured at one instant would
-    /// return while a later step is still running; this does not.
+    /// Returns the active device state's shared completion signal, so any step
+    /// registered while the device remains active extends the wait automatically
+    /// (issue #123 review).
     /// </remarks>
-    internal static async Task WhenClearedAsync(string deviceId)
-    {
-        while (Find(deviceId) is { } pending)
-            await pending.Completion.ConfigureAwait(false);
-    }
+    internal static Task WhenClearedAsync(string deviceId) =>
+        Find(deviceId)?.Completion ?? Task.CompletedTask;
 
     /// <summary>
     /// Test seam: forgets every registration. The abandoned work itself keeps
     /// running; only the record of it is dropped.
     /// </summary>
-    internal static void Clear() => s_pending.Clear();
+    internal static void Clear()
+    {
+        lock (s_gate)
+            s_pending.Clear();
+    }
+
+    private sealed record ActiveItem(string Step, Task SettledWork, TimeSpan AbandonedAt);
+
+    private sealed class DeviceState
+    {
+        private readonly string _deviceId;
+
+        internal DeviceState(string deviceId, TimeProvider clock, long originTicks, ActiveItem first)
+        {
+            _deviceId = deviceId;
+            Clock = clock;
+            OriginTicks = originTicks;
+            Items = [first];
+            Cleared = new TaskCompletionSource();
+            Snapshot = BuildSnapshot();
+        }
+
+        internal TimeProvider Clock { get; }
+        internal long OriginTicks { get; }
+        internal List<ActiveItem> Items { get; }
+        internal TaskCompletionSource Cleared { get; }
+        internal PendingTeardown Snapshot { get; private set; }
+
+        internal TimeSpan SampleElapsed() =>
+            Clock.GetElapsedTime(OriginTicks, Clock.GetTimestamp());
+
+        internal bool PruneCompleted()
+        {
+            int removed = Items.RemoveAll(static item => item.SettledWork.IsCompleted);
+            if (Items.Count == 0)
+                return false;
+
+            if (removed > 0)
+                Snapshot = BuildSnapshot();
+
+            return true;
+        }
+
+        internal void Append(ActiveItem item)
+        {
+            Items.Add(item);
+            Snapshot = BuildSnapshot();
+        }
+
+        internal bool Remove(ActiveItem item)
+        {
+            bool removed = Items.Remove(item);
+            int extraRemoved = Items.RemoveAll(static i => i.SettledWork.IsCompleted);
+            if (Items.Count == 0)
+                return false;
+
+            if (removed || extraRemoved > 0)
+                Snapshot = BuildSnapshot();
+
+            return true;
+        }
+
+        private PendingTeardown BuildSnapshot()
+        {
+            var activeSteps = new ActiveTeardownStep[Items.Count];
+            for (int i = 0; i < Items.Count; i++)
+                activeSteps[i] = new ActiveTeardownStep(Items[i].Step, Items[i].AbandonedAt);
+
+            var record = PendingTeardownLedger.FromActive(_deviceId, activeSteps);
+            return new PendingTeardown(record, Cleared.Task, OriginTicks, Clock);
+        }
+    }
 
     /// <summary>
     /// A task that completes when <paramref name="work"/> does, successfully
@@ -383,37 +516,6 @@ internal sealed class PendingTeardown
     /// </summary>
     internal PendingTeardownDecision Evaluate() =>
         PendingTeardownLedger.Evaluate(Record, SampleNow(), PendingTeardownPolicy.Default);
-
-    /// <summary>
-    /// This entry plus a newly abandoned <paramref name="step"/>, or a brand-new
-    /// entry anchored to <paramref name="clock"/> when the prior composite has
-    /// already completed.
-    /// </summary>
-    /// <remarks>
-    /// Both accumulations are bounded, because a refusal that expires makes an
-    /// admitted open able to wedge and register in turn. A driver that stays
-    /// wedged for hours while a proxy retries on a backoff produces hundreds of
-    /// registrations on one device, and this used to grow a step name and a nested
-    /// <see cref="Task.WhenAll(Task[])"/> for every one of them. The step list
-    /// feeds the operator's Warning and the exception message, so it would have
-    /// printed the same three names hundreds of times over.
-    /// <para>
-    /// Steps are therefore distinct by name: there are only three, and which ones
-    /// are parked is the diagnostic, not how many times each was retried. When the
-    /// prior composite has already completed (and its removal continuation has not
-    /// yet run), a fresh entry is started so the dead teardown's stale
-    /// first-abandonment anchor, steps, and clock are never inherited (issue #370).
-    /// </para>
-    /// </remarks>
-    internal PendingTeardown With(string step, Task settledWork, TimeProvider clock)
-    {
-        if (Completion.IsCompleted)
-            return PendingTeardowns.NewEntry(DeviceId, step, settledWork, clock);
-
-        var updated = PendingTeardownLedger.RecordAbandonment(
-            Record, priorCompleted: false, step, SampleNow());
-        return new PendingTeardown(updated, Task.WhenAll(Completion, settledWork), _originTicks, _clock);
-    }
 
     /// <param name="decision">
     /// The single-timestamp evaluation the refusal was decided on, so the remaining

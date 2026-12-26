@@ -64,6 +64,14 @@ internal readonly record struct PendingTeardownDecision(
     TimeSpan Ceiling);
 
 /// <summary>
+/// One active (not yet completed) teardown step tracked for a device, carrying
+/// its abandonment offset on the device's monotonic timeline.
+/// </summary>
+/// <param name="Step">The teardown step name that overran.</param>
+/// <param name="AbandonedAt">Monotonic offset when this step was abandoned.</param>
+internal readonly record struct ActiveTeardownStep(string Step, TimeSpan AbandonedAt);
+
+/// <summary>
 /// Pure, clock-free state transitions, refusal policy evaluation, and message
 /// formatting for abandoned camera teardowns.
 /// </summary>
@@ -77,6 +85,41 @@ internal static class PendingTeardownLedger
     /// </summary>
     internal static PendingTeardownEntry Start(string deviceId, string step, TimeSpan at) =>
         new(deviceId, [step], FirstAbandonedAt: at, LastAbandonedAt: at);
+
+    /// <summary>
+    /// Derives an immutable <see cref="PendingTeardownEntry"/> from the currently
+    /// active teardown steps on <paramref name="deviceId"/>.
+    /// </summary>
+    /// <remarks>
+    /// Distinct step names are preserved in order of first appearance.
+    /// <see cref="PendingTeardownEntry.FirstAbandonedAt"/> is the minimum offset
+    /// across the live items, so when the oldest teardown finishes, the ceiling
+    /// anchor advances to the oldest remaining live teardown.
+    /// </remarks>
+    internal static PendingTeardownEntry FromActive(
+        string deviceId,
+        IReadOnlyList<ActiveTeardownStep> active)
+    {
+        if (active.Count == 0)
+            throw new ArgumentException("At least one active teardown step is required.", nameof(active));
+
+        var steps = ImmutableArray.CreateBuilder<string>();
+        var firstAt = active[0].AbandonedAt;
+        var lastAt = active[0].AbandonedAt;
+
+        for (int i = 0; i < active.Count; i++)
+        {
+            var item = active[i];
+            if (!steps.Contains(item.Step))
+                steps.Add(item.Step);
+            if (item.AbandonedAt < firstAt)
+                firstAt = item.AbandonedAt;
+            if (item.AbandonedAt > lastAt)
+                lastAt = item.AbandonedAt;
+        }
+
+        return new PendingTeardownEntry(deviceId, steps.ToImmutable(), firstAt, lastAt);
+    }
 
     /// <summary>
     /// Records an additional abandoned step on a live entry, or starts a fresh

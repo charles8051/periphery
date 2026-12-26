@@ -32,6 +32,30 @@ public sealed class PendingTeardownLedgerTests
     }
 
     [Fact]
+    public void FromActive_DeduplicatesStepsAndComputesMinMaxAnchors()
+    {
+        var active = new ActiveTeardownStep[]
+        {
+            new(BoundedTeardown.Steps.StopCapture, TimeSpan.FromSeconds(10)),
+            new(BoundedTeardown.Steps.BackendDispose, TimeSpan.FromSeconds(2)),
+            new(BoundedTeardown.Steps.StopCapture, TimeSpan.FromSeconds(25)),
+        };
+
+        var entry = PendingTeardownLedger.FromActive("dev-1", active);
+
+        Assert.Equal("dev-1", entry.DeviceId);
+        Assert.Equal([BoundedTeardown.Steps.StopCapture, BoundedTeardown.Steps.BackendDispose], entry.Steps);
+        Assert.Equal(TimeSpan.FromSeconds(2), entry.FirstAbandonedAt);
+        Assert.Equal(TimeSpan.FromSeconds(25), entry.LastAbandonedAt);
+    }
+
+    [Fact]
+    public void FromActive_EmptyThrowsArgumentException()
+    {
+        Assert.Throws<ArgumentException>(() => PendingTeardownLedger.FromActive("dev-1", []));
+    }
+
+    [Fact]
     public void RecordAbandonment_OnLiveEntry_DeduplicatesStepsAndPreservesFirstAnchor()
     {
         var initial = PendingTeardownLedger.Start("dev-1", BoundedTeardown.Steps.StopCapture, TimeSpan.Zero);
@@ -332,27 +356,24 @@ public sealed class PendingTeardownShellTests : IDisposable
     }
 
     [Fact]
-    public void With_WhenPriorCompleted_StartsFreshEntryUsingCallersClock()
+    public async Task Register_WhenPriorCompleted_StartsFreshEntryUsingCallersClock()
     {
+        var id = "TEST\\CAM\\FRESH";
         var staleClock = new FakeTimeProvider();
         var callerClock = new FakeTimeProvider();
-        var priorWork = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var freshWork = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var priorWork = new TaskCompletionSource();
+        var freshWork = new TaskCompletionSource();
 
-        var prior = PendingTeardowns.NewEntry(
-            "TEST\\CAM\\FRESH", BoundedTeardown.Steps.StopCapture, priorWork.Task, staleClock);
+        PendingTeardowns.Register(id, BoundedTeardown.Steps.StopCapture, priorWork.Task, staleClock);
 
         // Age the prior entry well past the 5-minute ceiling, then complete it.
-        // This models the race where Register runs after Completion.IsCompleted
-        // becomes true but before the removal continuation runs.
         staleClock.Advance(PendingTeardowns.RefusalCeiling + TimeSpan.FromMinutes(5));
-        priorWork.SetResult();
-        Assert.True(prior.Completion.IsCompleted);
+        await Task.Run(() => priorWork.SetResult());
 
-        var replacement = prior.With(BoundedTeardown.Steps.BackendDispose, freshWork.Task, callerClock);
+        PendingTeardowns.Register(id, BoundedTeardown.Steps.BackendDispose, freshWork.Task, callerClock);
+        var replacement = PendingTeardowns.Find(id)!;
 
         Assert.Equal([BoundedTeardown.Steps.BackendDispose], replacement.Steps);
-        Assert.Same(freshWork.Task, replacement.Completion);
 
         // Bound to callerClock: advancing staleClock must not age replacement.
         staleClock.Advance(TimeSpan.FromHours(1));
@@ -368,7 +389,59 @@ public sealed class PendingTeardownShellTests : IDisposable
         callerClock.Advance(TimeSpan.FromTicks(1));
         Assert.False(replacement.Evaluate().IsRefused);
 
-        freshWork.SetResult();
+        await Task.Run(() => freshWork.SetResult());
+        Assert.Null(PendingTeardowns.Find(id));
+    }
+
+    [Fact]
+    public async Task RegisterTwoTeardowns_WhenFirstCompletes_CeilingAnchorAdvancesToSecond()
+    {
+        var id = "TEST\\CAM\\ANCHOR\\ADVANCE";
+        var clock = new FakeTimeProvider();
+        var first = new TaskCompletionSource();
+        var second = new TaskCompletionSource();
+        var third = new TaskCompletionSource();
+
+        // Teardown #1 at t = 0.
+        PendingTeardowns.Register(id, BoundedTeardown.Steps.StopCapture, first.Task, clock);
+
+        // Teardown #2 at t = 10s while #1 is still running.
+        clock.Advance(TimeSpan.FromSeconds(10));
+        PendingTeardowns.Register(id, BoundedTeardown.Steps.BackendDispose, second.Task, clock);
+
+        var bothActive = PendingTeardowns.Find(id)!;
+        Assert.Equal([BoundedTeardown.Steps.StopCapture, BoundedTeardown.Steps.BackendDispose], bothActive.Steps);
+        Assert.Equal(TimeSpan.FromSeconds(10), bothActive.Evaluate().PendingFor);
+
+        // Complete teardown #1: the active list drops #1 and recomputes FirstAbandonedAt to t = 10s.
+        await Task.Run(() => first.SetResult());
+
+        var afterFirstCompleted = PendingTeardowns.Find(id)!;
+        Assert.Equal([BoundedTeardown.Steps.BackendDispose], afterFirstCompleted.Steps);
+        Assert.Equal(TimeSpan.Zero, afterFirstCompleted.Evaluate().PendingFor);
+        Assert.Equal(PendingTeardowns.RefusalWindow, afterFirstCompleted.Evaluate().Remaining);
+
+        // Advance to t = 4m50s (280s past t = 10s) and register a third step so the rolling
+        // window is fresh and only the refusal ceiling binds.
+        clock.Advance(TimeSpan.FromMinutes(4) + TimeSpan.FromSeconds(40));
+        PendingTeardowns.Register(id, BoundedTeardown.Steps.ProducerExit, third.Task, clock);
+
+        // At t = 5m00s (300s from t = 0, 290s from t = 10s), the ceiling must still have 10s left.
+        // If FirstAbandonedAt had stayed pinned at t = 0, ThrowIfPending would admit here.
+        clock.Advance(TimeSpan.FromSeconds(10));
+        var ex = Assert.Throws<CameraTeardownPendingException>(() => PendingTeardowns.ThrowIfPending(id));
+        Assert.Equal(TimeSpan.FromSeconds(290), ex.PendingFor);
+        Assert.Contains("lifts on its own in 10s", ex.Message);
+
+        // At t = 5m10s (300s from t = 10s), the ceiling expires and admission succeeds.
+        clock.Advance(TimeSpan.FromSeconds(10));
+        PendingTeardowns.ThrowIfPending(id);
+
+        await Task.Run(() => second.SetResult());
+        Assert.NotNull(PendingTeardowns.Find(id));
+
+        await Task.Run(() => third.SetResult());
+        Assert.Null(PendingTeardowns.Find(id));
     }
 
     private sealed class CountingTimeProvider : TimeProvider
