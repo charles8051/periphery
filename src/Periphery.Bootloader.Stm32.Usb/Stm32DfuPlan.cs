@@ -83,10 +83,10 @@ internal static class Stm32DfuPlan
     }
 
     // Prefer an explicit FlashOptions.JumpAddress. Otherwise skip empty segments so we never
-    // SetAddress to one or jump into erased flash. A single non-empty segment is unambiguous; for
-    // multi-segment images, select the canonical STM32 internal flash base (0x08000000) when a
-    // non-empty segment starts there, and reject sparse multi-segment images with no segment at
-    // FlashBase rather than guessing a vector table.
+    // SetAddress to one or jump into erased flash. Only infer the canonical STM32 internal flash
+    // base (0x08000000) when a non-empty segment starts there; reject any non-empty image without
+    // a segment at FlashBase rather than guessing a vector-table address (even a single RAM or
+    // offset segment may not be a valid boot target).
     private static uint? SelectJumpAddress(FirmwareImage image, FlashOptions options)
     {
         if (options.JumpAddress is { } explicitAddress)
@@ -95,31 +95,23 @@ internal static class Stm32DfuPlan
         if (image.Segments.IsDefaultOrEmpty)
             return null;
 
-        int nonEmptyCount = 0;
-        uint singleAddress = 0;
-        bool hasFlashBase = false;
+        bool hasNonEmpty = false;
         foreach (var segment in image.Segments)
         {
             if (segment.Data.Length == 0)
                 continue;
 
-            nonEmptyCount++;
-            singleAddress = segment.Address;
+            hasNonEmpty = true;
             if (segment.Address == FlashBase)
-                hasFlashBase = true;
+                return FlashBase;
         }
 
-        if (nonEmptyCount == 0)
+        if (!hasNonEmpty)
             return null;
 
-        if (nonEmptyCount == 1)
-            return singleAddress;
-
-        if (hasFlashBase)
-            return FlashBase;
-
         throw new Stm32DfuException(
-            $"multi-segment image has {nonEmptyCount} non-empty segments and none at 0x{FlashBase:X8}, " +
-            "so the vector-table jump target is ambiguous. Set FlashOptions.JumpAddress or LeaveAfterFlash = false.");
+            $"no non-empty segment starts at STM32 flash base 0x{FlashBase:X8}, so the application " +
+            "vector-table jump target cannot be inferred safely. Set FlashOptions.JumpAddress " +
+            "explicitly or disable FlashOptions.LeaveAfterFlash.");
     }
 }
