@@ -284,6 +284,8 @@ public class DeviceWatcherHandlerIsolationTests
         var registrar = new DeviceTracker(new DeviceFilter(), "registers during unbind");
         watcher.AddTracker(registrar);
 
+        await watcher.StartAsync();
+
         Exception? observed = null;
         registrar.StateChanged += (_, _) =>
         {
@@ -294,7 +296,6 @@ public class DeviceWatcherHandlerIsolationTests
             catch (Exception ex) { observed ??= ex; }
         };
 
-        await watcher.StartAsync();
         await watcher.DisposeAsync();
 
         Assert.IsType<ObjectDisposedException>(observed);

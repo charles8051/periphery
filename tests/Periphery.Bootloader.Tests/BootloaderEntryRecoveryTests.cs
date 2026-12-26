@@ -730,6 +730,106 @@ public class BootloaderEntryRecoveryTests
         Assert.Equal([ResetKind.PnpDisableEnable], reset.Performed.Select(s => s.Kind));
     }
 
+    // ── Regression tests for #371 ───────────────────────────────────────────────────────────────
+
+    private sealed class RecordingPolicy(Func<RecoveryContext, RecoveryDirective> decide) : IRecoveryPolicy
+    {
+        public List<Exception?> SeenFaults { get; } = [];
+
+        public RecoveryDirective Decide(RecoveryContext context)
+        {
+            SeenFaults.Add(context.LastFault);
+            return decide(context);
+        }
+    }
+
+    [Fact]
+    public async Task Attempt_two_timeout_is_not_masked_by_attempt_one_enter_exception_on_retry()
+    {
+        var time = new TimerSignalingFakeTimeProvider();
+        var bootSource = new FakeWaitSource();
+        var appSource = new FakeWaitSource([App]);
+        var reset = new FakeReset([Soft]);
+        var firstFault = new InvalidOperationException("attempt 1 enter failed");
+
+        int attempts = 0;
+        var entry = new FakeEntry(BootFilter, _ =>
+        {
+            attempts++;
+            if (attempts == 1)
+                throw firstFault;
+            // Attempt 2 succeeds in EnterAsync, then never produces a bootloader so WaitForDeviceAsync times out.
+            return Task.CompletedTask;
+        });
+
+        var policy = new RecordingPolicy(ctx =>
+            ctx.Attempt == 1 ? new RecoveryDirective.Retry(TimeSpan.Zero) : new RecoveryDirective.GiveUp());
+
+        var options = new BootloaderEntryOptions
+        {
+            Correlation = DeviceCorrelationMode.ByLocationPath,
+            BootloaderTimeout = TimeSpan.FromSeconds(5),
+            TimeProvider = time,
+            Recovery = new BootloaderEntryRecovery(reset, Policy: policy, ReturnTimeout: TimeSpan.FromSeconds(5)),
+        };
+
+        var ex = await Assert.ThrowsAsync<BootloaderEntryException>(() =>
+            time.RunAdvancingAsync(() => BootloaderEntryOrchestrator.RunAsync<string>(
+                entry, App,
+                flash: (dev, ct) => Task.FromResult("ok"),
+                options: options,
+                waitSource: Route(bootSource, appSource))));
+
+        Assert.Equal(2, policy.SeenFaults.Count);
+        Assert.Same(firstFault, policy.SeenFaults[0]);
+        var secondFault = Assert.IsType<BootloaderEntryException>(policy.SeenFaults[1]);
+        Assert.Contains("did not re-enumerate", secondFault.Message);
+        Assert.Same(secondFault, ex.InnerException);
+    }
+
+    [Fact]
+    public async Task Attempt_two_timeout_is_not_masked_by_attempt_one_enter_exception_after_reset()
+    {
+        var time = new TimerSignalingFakeTimeProvider();
+        var bootSource = new FakeWaitSource();
+        var appSource = new FakeWaitSource([App]);
+        var reset = new FakeReset([DisableEnable]);
+        var firstFault = new InvalidOperationException("attempt 1 enter failed");
+
+        int attempts = 0;
+        var entry = new FakeEntry(BootFilter, _ =>
+        {
+            attempts++;
+            if (attempts == 1)
+                throw firstFault;
+            return Task.CompletedTask;
+        });
+
+        var policy = new RecordingPolicy(ctx =>
+            ctx.Attempt == 1 ? new RecoveryDirective.Reset(DisableEnable) : new RecoveryDirective.GiveUp());
+
+        var options = new BootloaderEntryOptions
+        {
+            Correlation = DeviceCorrelationMode.ByLocationPath,
+            BootloaderTimeout = TimeSpan.FromSeconds(5),
+            TimeProvider = time,
+            Recovery = new BootloaderEntryRecovery(reset, Policy: policy, ReturnTimeout: TimeSpan.FromSeconds(5)),
+        };
+
+        var ex = await Assert.ThrowsAsync<BootloaderEntryException>(() =>
+            time.RunAdvancingAsync(() => BootloaderEntryOrchestrator.RunAsync<string>(
+                entry, App,
+                flash: (dev, ct) => Task.FromResult("ok"),
+                options: options,
+                waitSource: Route(bootSource, appSource))));
+
+        Assert.Equal(2, policy.SeenFaults.Count);
+        Assert.Same(firstFault, policy.SeenFaults[0]);
+        var secondFault = Assert.IsType<BootloaderEntryException>(policy.SeenFaults[1]);
+        Assert.Contains("did not re-enumerate", secondFault.Message);
+        Assert.Same(secondFault, ex.InnerException);
+    }
+
     private sealed class Progress(Action<BootloaderEntryPhase> onReport) : IProgress<BootloaderEntryPhase>
     {
         public void Report(BootloaderEntryPhase value) => onReport(value);

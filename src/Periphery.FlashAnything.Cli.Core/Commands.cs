@@ -160,7 +160,7 @@ internal static class Commands
             // streaming each board's terminal outcome as it lands. Boards finish interleaved, so a
             // small lock keeps each line atomic and prints each id exactly once.
             Console.WriteLine($"Flashing {targets.Count} targets in parallel...");
-            var printed = new HashSet<string>();
+            var printed = new HashSet<DeviceId>();
             var printLock = new object();
             void OnState(AppState s)
             {

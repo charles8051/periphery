@@ -205,7 +205,7 @@ public sealed class AbandonedTeardownTests : IDisposable
         // First step abandons; the exception is built from that snapshot.
         PendingTeardowns.Register(id, BoundedTeardown.Steps.StopCapture, stopGate.Task, clock);
         var pending = PendingTeardowns.Find(id)!;
-        var ex = pending.ToException(pending.SinceLastAbandoned);
+        var ex = pending.ToException(pending.Evaluate());
 
         // A second step abandons before the first completes.
         PendingTeardowns.Register(id, BoundedTeardown.Steps.ProducerExit, producerGate.Task, clock);
