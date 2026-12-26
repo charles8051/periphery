@@ -177,49 +177,60 @@ internal sealed class DeviceTrackerResolution
     }
 
     /// <summary>
-    /// A matching device became inactive. Releases the connected-latch slot it
-    /// held; keeps the snapshot iff the present latch still holds the same id
-    /// (Bluetooth present-not-connected), otherwise releases the slot entirely.
+    /// A matching device became inactive. Releases the connected-latch slot on
+    /// every profile that holds it; for each such profile, keeps the snapshot
+    /// iff that profile's present latch still holds the same id (Bluetooth
+    /// present-not-connected), otherwise releases the slot entirely.
     /// </summary>
     public DeviceTrackerResolution ApplyDisconnected(DeviceInfo device)
     {
+        var devicesByProfile = _devicesByProfile;
+        var connectedLatch = _connectedLatch;
+        bool changed = false;
+
         foreach (var profile in _profiles)
         {
-            if (_connectedLatch[profile] != device.Id) continue;
+            if (connectedLatch[profile] != device.Id) continue;
 
-            var connectedLatch = _connectedLatch.SetItem(profile, null);
-            var devicesByProfile = _presentLatch[profile] == device.Id
-                ? SetDevice(profile, device)        // keep snapshot (BT present-not-connected)
-                : RemoveDevice(profile, device.Id); // no appearance basis; release slot
-
-            return With(devicesByProfile: devicesByProfile, connectedLatch: connectedLatch);
+            connectedLatch = connectedLatch.SetItem(profile, null);
+            var profileDevices = devicesByProfile[profile];
+            devicesByProfile = _presentLatch[profile] == device.Id
+                ? devicesByProfile.SetItem(profile, profileDevices.SetItem(device.Id, device)) // keep snapshot (BT present-not-connected)
+                : devicesByProfile.SetItem(profile, profileDevices.Remove(device.Id));        // no appearance basis; release slot
+            changed = true;
         }
 
-        return this;
+        return changed ? With(devicesByProfile: devicesByProfile, connectedLatch: connectedLatch) : this;
     }
 
     /// <summary>
-    /// A matching device left the OS device tree. Removes its snapshot from the
-    /// owning profile and clears whichever latch slots held its id.
+    /// A matching device left the OS device tree. Removes its snapshot and
+    /// clears whichever latch slots hold its id across every profile.
     /// </summary>
     public DeviceTrackerResolution ApplyDisappeared(DeviceInfo device)
     {
+        var devicesByProfile = _devicesByProfile;
+        var presentLatch = _presentLatch;
+        var connectedLatch = _connectedLatch;
+        bool changed = false;
+
         foreach (var profile in _profiles)
         {
-            if (!_devicesByProfile[profile].ContainsKey(device.Id)) continue;
+            bool hasDevice = devicesByProfile[profile].ContainsKey(device.Id);
+            bool hasPresent = presentLatch[profile] == device.Id;
+            bool hasConnected = connectedLatch[profile] == device.Id;
+            if (!hasDevice && !hasPresent && !hasConnected) continue;
 
-            var devicesByProfile = RemoveDevice(profile, device.Id);
-            var presentLatch = _presentLatch[profile] == device.Id
-                ? _presentLatch.SetItem(profile, null)
-                : _presentLatch;
-            var connectedLatch = _connectedLatch[profile] == device.Id
-                ? _connectedLatch.SetItem(profile, null)
-                : _connectedLatch;
-
-            return With(devicesByProfile, presentLatch, connectedLatch);
+            if (hasDevice)
+                devicesByProfile = devicesByProfile.SetItem(profile, devicesByProfile[profile].Remove(device.Id));
+            if (hasPresent)
+                presentLatch = presentLatch.SetItem(profile, null);
+            if (hasConnected)
+                connectedLatch = connectedLatch.SetItem(profile, null);
+            changed = true;
         }
 
-        return this;
+        return changed ? With(devicesByProfile, presentLatch, connectedLatch) : this;
     }
 
     /// <summary>
@@ -259,7 +270,7 @@ internal sealed class DeviceTrackerResolution
 
     /// <summary>
     /// Refresh a device snapshot in place: replace the stored
-    /// <see cref="DeviceInfo"/> for the first profile whose matched-device map
+    /// <see cref="DeviceInfo"/> for every profile whose matched-device map
     /// contains <paramref name="current"/>'s id, leaving every latch slot
     /// untouched. The shell calls this only when the changed device is the
     /// resolved one; whether to re-resolve is the shell's decision (it depends
@@ -268,13 +279,17 @@ internal sealed class DeviceTrackerResolution
     /// </summary>
     public DeviceTrackerResolution ApplyPropertyChanged(DeviceInfo current)
     {
+        var devicesByProfile = _devicesByProfile;
+        bool changed = false;
+
         foreach (var profile in _profiles)
         {
-            if (!_devicesByProfile[profile].ContainsKey(current.Id)) continue;
-            return With(devicesByProfile: SetDevice(profile, current));
+            if (!devicesByProfile[profile].ContainsKey(current.Id)) continue;
+            devicesByProfile = devicesByProfile.SetItem(profile, devicesByProfile[profile].SetItem(current.Id, current));
+            changed = true;
         }
 
-        return this;
+        return changed ? With(devicesByProfile: devicesByProfile) : this;
     }
 
     // ── Resolution ─────────────────────────────────────────────────────

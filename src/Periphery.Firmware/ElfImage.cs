@@ -65,6 +65,8 @@ public static class ElfImage
         var span = content.Span;
         if (!HasMagic(span))
             throw new ElfFormatException("Not an ELF file: missing the 0x7F 'E' 'L' 'F' magic.");
+        if (span.Length < 6)
+            throw new ElfFormatException($"Truncated ELF header ({span.Length} bytes; need at least 6).");
 
         bool is64 = span[4] switch
         {
@@ -111,8 +113,8 @@ public static class ElfImage
             throw new ElfFormatException(
                 $"ELF program-header entry size {phentsize} is below the {minEnt}-byte minimum for this class.");
 
-        ulong tableEnd = phoff + (ulong)phnum * (ulong)phentsize;
-        if (phoff > (ulong)span.Length || tableEnd > (ulong)span.Length)
+        ulong tableSize = (ulong)phnum * (ulong)phentsize;
+        if (phoff > (ulong)span.Length || tableSize > (ulong)span.Length - phoff)
             throw new ElfFormatException("ELF program-header table runs past the end of the file (truncated).");
 
         var segments = new List<FirmwareSegment>(phnum);
@@ -141,10 +143,10 @@ public static class ElfImage
             if (pFilesz == 0)
                 continue; // pure .bss (p_memsz > 0, p_filesz == 0) — zero-filled at runtime, not on disk.
 
-            if (pOffset + pFilesz > (ulong)span.Length)
+            if (pOffset > (ulong)span.Length || pFilesz > (ulong)span.Length - pOffset)
                 throw new ElfFormatException(
-                    $"ELF PT_LOAD segment {i} data [0x{pOffset:X}, 0x{pOffset + pFilesz:X}) runs past the end of the file.");
-            if (pPaddr > uint.MaxValue || pPaddr + pFilesz > (ulong)uint.MaxValue + 1)
+                    $"ELF PT_LOAD segment {i} data at offset 0x{pOffset:X} (size 0x{pFilesz:X}) runs past the end of the file.");
+            if (pPaddr > uint.MaxValue || pFilesz > ((ulong)uint.MaxValue + 1) - pPaddr)
                 throw new ElfFormatException(
                     $"ELF PT_LOAD segment {i} load address 0x{pPaddr:X} (+0x{pFilesz:X}) is outside the 32-bit " +
                     "address space Periphery flashes.");

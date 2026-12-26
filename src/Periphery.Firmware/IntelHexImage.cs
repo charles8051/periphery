@@ -179,9 +179,15 @@ public sealed class IntelHexImage
                     sawEof = true;
                     break;
                 case 0x04: // extended linear address (upper 16 bits)
+                    if (count != 2)
+                        throw new IntelHexFormatException(
+                            $"Line {lineNo}: extended linear address (0x04) record must have byte count 2 (got {count}).");
                     baseAddress = ((rec[4] << 8) | rec[5]) << 16;
                     break;
                 case 0x02: // extended segment address (<< 4)
+                    if (count != 2)
+                        throw new IntelHexFormatException(
+                            $"Line {lineNo}: extended segment address (0x02) record must have byte count 2 (got {count}).");
                     baseAddress = ((rec[4] << 8) | rec[5]) << 4;
                     break;
                 case 0x03: // start segment address — execution hint, no image bytes
