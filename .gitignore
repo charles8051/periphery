@@ -90,3 +90,6 @@ GEMINI.md
 
 # Repowise codebase index. Machine-local, regenerable, and large.
 .repowise/
+
+# Output of .github/test-ledger
+.test-ledger/

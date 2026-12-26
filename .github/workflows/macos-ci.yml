@@ -39,12 +39,19 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      force:
+        description: 'Run every test, including those whose inputs already passed'
+        type: boolean
+        default: false
 
 # Least privilege: nothing here writes to the repo. Both jobs only check out and
 # run dotnet; the artifact upload rides the runner's own runtime token, not this
-# one. Matters most for device-tests, which runs on a persistent self-hosted rig.
+# one. actions: read is for the test ledger, which is stored as workflow artifacts.
+# Matters most for device-tests, which runs on a persistent self-hosted rig.
 permissions:
   contents: read
+  actions: read
 
 # Cancel a superseded run — at 10x, a stale build is the most expensive kind of
 # waste here. Deliberately the opposite of peanut-gallery.yml's cancel-in-progress:
@@ -68,22 +75,48 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      # Selects the tests whose inputs have not already passed (.github/test-ledger).
+      - name: Plan
+        id: plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          dotnet run .github/test-ledger/test-ledger.cs -- selftest
+          dotnet run .github/test-ledger/test-ledger.cs -- plan --leg macos ${{ inputs.force && '--force' || '' }}
+
       - name: Restore
-        run: dotnet restore Periphery.slnx
+        if: steps.plan.outputs.any == 'true'
+        run: dotnet restore .test-ledger/selected.slnx
 
       - name: Build
+        if: steps.plan.outputs.any == 'true'
         # PeripheryLocalFeedDisable suppresses the on-build local-feed write
         # (the runner shouldn't scribble into ~/.nuget/local-feed).
-        run: dotnet build Periphery.slnx --configuration Release --no-restore -p:PeripheryLocalFeedDisable=true
+        run: dotnet build .test-ledger/selected.slnx --configuration Release --no-restore -p:PeripheryLocalFeedDisable=true
 
       - name: Test (unit)
+        if: steps.plan.outputs.any == 'true'
         # The MacOS*ContractTests run their inherited single-enumeration invariants
         # against the real IOKit path in this tier, so a broken P/Invoke binding
         # reddens the run here rather than waiting for a device rig.
-        run: dotnet test Periphery.slnx --configuration Release --no-build --filter "Category!=Integration" --logger "trx;LogFileName=test-macos.trx"
+        run: dotnet test .test-ledger/selected.slnx --configuration Release --no-build --filter "Category!=Integration" --logger "trx;LogFileName=test-macos.trx"
+
+      - name: Record the pass
+        run: dotnet run .github/test-ledger/test-ledger.cs -- record
+
+      - name: Upload the test ledger
+        # Without it the next run repeats these tests. That is no reason to fail this one.
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-ledger-macos
+          path: .test-ledger/ledger.json
+          include-hidden-files: true
+          overwrite: true
+          retention-days: 7
 
       - name: Upload test results
-        if: always()
+        if: always() && steps.plan.outputs.any == 'true'
         # Diagnostic only — an upload failure (e.g. the account-wide artifact
         # storage quota) must not fail the job and red-X an otherwise green run.
         continue-on-error: true

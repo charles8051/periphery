@@ -1,0 +1,12 @@
+{
+  "maxAgeDays": 7,
+  "ignore": ["**/*.md", "docs/**", "scratch/**", ".github/**", ".config/**", ".csharpierrc", ".gitattributes", "**/.gitignore"],
+  "units": {
+    "Periphery.Tests": { "reads": [] },
+    "Periphery.DebugProbe.StLink.Tests": { "reads": ["src/Periphery.DebugProbe.AlgorithmGen/**"] }
+  },
+  "legs": {
+    "linux": { "workflow": ".github/workflows/linux-ci.yml", "solution": "Periphery.slnx" },
+    "macos": { "workflow": ".github/workflows/macos-ci.yml", "solution": "Periphery.slnx" }
+  }
+}
