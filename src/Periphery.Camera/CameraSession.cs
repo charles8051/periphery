@@ -389,6 +389,8 @@ public sealed partial class CameraSession : IAsyncDisposable
     public async Task StopCaptureAsync(CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
+        if (Volatile.Read(ref _captureMode) == 0) return;
+
         await StopProducerAsync(expectedMode: 2, expectedGeneration: null, throwIfWrongMode: true)
             .ConfigureAwait(false);
     }
