@@ -3,7 +3,6 @@
 
 using System;
 using System.Collections.Immutable;
-using System.Linq;
 using Periphery.Firmware;
 
 namespace Periphery.Bootloader.Stm32.Usb;
@@ -19,6 +18,9 @@ namespace Periphery.Bootloader.Stm32.Usb;
 /// </remarks>
 internal static class Stm32DfuPlan
 {
+    /// <summary>Base of STM32 internal flash (matching <c>Stm32SerialPlan.FlashBase</c>).</summary>
+    internal const uint FlashBase = 0x08000000u;
+
     private const ushort FirstDataBlock = 2; // wBlockNum 0/1 are reserved; data blocks start at 2 (AN3156 §5.1)
 
     /// <summary>
@@ -72,13 +74,37 @@ internal static class Stm32DfuPlan
 
         if (options.LeaveAfterFlash)
         {
-            // Jump to the application's lowest address (its vector table / entry point).
-            uint jump = image.Segments.IsDefaultOrEmpty
-                ? 0x08000000u
-                : image.Segments.Min(s => s.Address);
-            steps.Add(new DfuStep.Leave(jump));
+            // FirmwareImage carries segments without a separate entry point, and AN3156 section 5.5
+            // Leave targets the Cortex-M vector-table base in internal flash (matching Stm32SerialPlan).
+            steps.Add(new DfuStep.Leave(SelectJumpAddress(image)));
         }
 
         return steps.ToImmutable();
+    }
+
+    // Ignore empty segments so we never SetAddress to one or jump into erased flash on an empty/erase-only
+    // image. Prefer the lowest non-empty segment at or above STM32 internal flash base (0x08000000) so
+    // auxiliary low-address segments do not override the vector table; fall back to the lowest non-empty
+    // segment only when all non-empty segments sit below FlashBase.
+    private static uint? SelectJumpAddress(FirmwareImage image)
+    {
+        if (image.Segments.IsDefaultOrEmpty)
+            return null;
+
+        uint? lowestFlash = null;
+        uint? lowestAny = null;
+        foreach (var segment in image.Segments)
+        {
+            if (segment.Data.Length == 0)
+                continue;
+
+            if (lowestAny is null || segment.Address < lowestAny.Value)
+                lowestAny = segment.Address;
+
+            if (segment.Address >= FlashBase && (lowestFlash is null || segment.Address < lowestFlash.Value))
+                lowestFlash = segment.Address;
+        }
+
+        return lowestFlash ?? lowestAny;
     }
 }

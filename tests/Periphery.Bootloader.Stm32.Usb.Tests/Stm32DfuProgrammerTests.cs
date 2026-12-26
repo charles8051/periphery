@@ -211,15 +211,38 @@ public class Stm32DfuProgrammerTests
     }
 
     [Fact]
-    public async Task FlashAsync_succeeds_when_dfuDnbusy_clears_on_final_allowed_poll()
+    public async Task FlashAsync_with_only_empty_segments_does_not_set_address_before_leave()
+    {
+        var fake = new FakeStm32DfuTransport()
+            .Ok(DfuState.DfuIdle)
+            .Ok(DfuState.DfuManifest);
+        var prog = Stm32DfuProgrammer.CreateForTest(Device(), fake, transferSize: 2048);
+        var image = FirmwareImage.FromSegments(new[]
+        {
+            new FirmwareSegment(0x08000000, Array.Empty<byte>()),
+        });
+
+        var result = await prog.FlashAsync(
+            FirmwarePayload.FromImage(image, FirmwareFormat.IntelHex),
+            FlashOptions.Default with { Erase = EraseMode.None, Verify = false });
+
+        Assert.True(result.Success);
+        var download = Assert.Single(fake.Downloads);
+        Assert.Equal((ushort)0, download.Block);
+        Assert.Empty(download.Data);
+    }
+
+    [Fact]
+    public async Task FlashAsync_allows_more_than_100_busy_polls_when_within_elapsed_budget()
     {
         var clock = new TimerSignalingFakeTimeProvider();
         var fake = new FakeStm32DfuTransport()
             .Ok(DfuState.DfuIdle)                                                        // EnsureIdle
             .Ok(DfuState.DfuDnloadIdle);                                                 // set address
-        for (int i = 0; i < Stm32DfuProgrammer.MaxStatusPolls - 1; i++)
-            fake.Ok(DfuState.DfuDnbusy, TimeSpan.FromMilliseconds(5));
-        fake.Ok(DfuState.DfuDnloadIdle);                                                 // clears on poll MaxStatusPolls
+        const int busyPolls = 150;
+        for (int i = 0; i < busyPolls; i++)
+            fake.Ok(DfuState.DfuDnbusy, TimeSpan.FromMilliseconds(1));
+        fake.Ok(DfuState.DfuDnloadIdle);                                                 // clears after 150 ms
 
         var prog = Stm32DfuProgrammer.CreateForTest(Device(), fake, transferSize: 2048, timeProvider: clock);
         var payload = FirmwarePayload.FromImage(FirmwareImage.FromBytes(0x08000000, new byte[16]), FirmwareFormat.RawBinary);
@@ -228,18 +251,19 @@ public class Stm32DfuProgrammerTests
             prog.FlashAsync(payload, FlashOptions.Default with { Erase = EraseMode.None, Verify = false, LeaveAfterFlash = false }));
 
         Assert.True(result.Success);
-        Assert.Equal(Stm32DfuProgrammer.MaxStatusPolls - 1, clock.ArmedDueTimes.Count);
-        Assert.Equal(2 + Stm32DfuProgrammer.MaxStatusPolls, fake.GetStatusCalls);
+        Assert.Equal(busyPolls, clock.ArmedDueTimes.Count);
+        Assert.Equal(2 + busyPolls + 1, fake.GetStatusCalls);
     }
 
     [Fact]
-    public async Task FlashAsync_fails_when_dfuDnbusy_exceeds_poll_bound()
+    public async Task FlashAsync_fails_when_dfuDnbusy_exceeds_max_busy_wait()
     {
         var clock = new TimerSignalingFakeTimeProvider();
         var fake = new FakeStm32DfuTransport()
             .Ok(DfuState.DfuIdle);                                                       // EnsureIdle
-        for (int i = 0; i < Stm32DfuProgrammer.MaxStatusPolls + 5; i++)
-            fake.Ok(DfuState.DfuDnbusy, TimeSpan.FromMilliseconds(5));
+        int expectedDelays = (int)(Stm32DfuProgrammer.MaxBusyWait / TimeSpan.FromSeconds(1));
+        for (int i = 0; i < expectedDelays + 5; i++)
+            fake.Ok(DfuState.DfuDnbusy, TimeSpan.FromSeconds(1));
 
         var prog = Stm32DfuProgrammer.CreateForTest(Device(), fake, transferSize: 2048, timeProvider: clock);
         var payload = FirmwarePayload.FromImage(FirmwareImage.FromBytes(0x08000000, new byte[16]), FirmwareFormat.RawBinary);
@@ -249,8 +273,54 @@ public class Stm32DfuProgrammerTests
 
         Assert.False(result.Success);
         Assert.Contains("dfuDNBUSY", result.Error);
-        Assert.Equal(Stm32DfuProgrammer.MaxStatusPolls - 1, clock.ArmedDueTimes.Count);
-        Assert.Equal(1 + Stm32DfuProgrammer.MaxStatusPolls, fake.GetStatusCalls);
+        Assert.Equal(expectedDelays, clock.ArmedDueTimes.Count);
+        Assert.Equal(1 + expectedDelays + 1, fake.GetStatusCalls);
+    }
+
+    [Fact]
+    public async Task FlashAsync_fails_when_dfuDnbusy_exceeds_consecutive_zero_timeout_poll_cap()
+    {
+        var clock = new TimerSignalingFakeTimeProvider();
+        var fake = new FakeStm32DfuTransport()
+            .Ok(DfuState.DfuIdle);                                                       // EnsureIdle
+        for (int i = 0; i < Stm32DfuProgrammer.MaxZeroTimeoutPolls + 5; i++)
+            fake.Ok(DfuState.DfuDnbusy, TimeSpan.Zero);
+
+        var prog = Stm32DfuProgrammer.CreateForTest(Device(), fake, transferSize: 2048, timeProvider: clock);
+        var payload = FirmwarePayload.FromImage(FirmwareImage.FromBytes(0x08000000, new byte[16]), FirmwareFormat.RawBinary);
+
+        var result = await clock.RunAdvancingAsync(() =>
+            prog.FlashAsync(payload, FlashOptions.Default with { Erase = EraseMode.None, Verify = false, LeaveAfterFlash = false }));
+
+        Assert.False(result.Success);
+        Assert.Contains("dfuDNBUSY", result.Error);
+        Assert.Contains("zero-timeout", result.Error);
+        Assert.Empty(clock.ArmedDueTimes);
+        Assert.Equal(1 + Stm32DfuProgrammer.MaxZeroTimeoutPolls, fake.GetStatusCalls);
+    }
+
+    [Fact]
+    public async Task FlashAsync_resets_consecutive_zero_timeout_poll_count_after_nonzero_timeout()
+    {
+        var clock = new TimerSignalingFakeTimeProvider();
+        var fake = new FakeStm32DfuTransport()
+            .Ok(DfuState.DfuIdle)                                                        // EnsureIdle
+            .Ok(DfuState.DfuDnloadIdle);                                                 // set address
+        for (int i = 0; i < Stm32DfuProgrammer.MaxZeroTimeoutPolls - 1; i++)
+            fake.Ok(DfuState.DfuDnbusy, TimeSpan.Zero);
+        fake.Ok(DfuState.DfuDnbusy, TimeSpan.FromMilliseconds(1));
+        for (int i = 0; i < 50; i++)
+            fake.Ok(DfuState.DfuDnbusy, TimeSpan.Zero);
+        fake.Ok(DfuState.DfuDnloadIdle);
+
+        var prog = Stm32DfuProgrammer.CreateForTest(Device(), fake, transferSize: 2048, timeProvider: clock);
+        var payload = FirmwarePayload.FromImage(FirmwareImage.FromBytes(0x08000000, new byte[16]), FirmwareFormat.RawBinary);
+
+        var result = await clock.RunAdvancingAsync(() =>
+            prog.FlashAsync(payload, FlashOptions.Default with { Erase = EraseMode.None, Verify = false, LeaveAfterFlash = false }));
+
+        Assert.True(result.Success);
+        Assert.Equal(new[] { TimeSpan.FromMilliseconds(1) }, clock.ArmedDueTimes);
     }
 
     [Fact]

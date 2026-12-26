@@ -112,4 +112,64 @@ public class Stm32DfuPlanTests
 
         Assert.Contains("wBlockNum", ex.Message);
     }
+
+    [Fact]
+    public void Plan_ignores_empty_lower_address_segment_when_selecting_jump_address()
+    {
+        var image = FirmwareImage.FromSegments(new[]
+        {
+            new FirmwareSegment(0x08000000, System.Array.Empty<byte>()),
+            new FirmwareSegment(0x08004000, new byte[16]),
+        });
+
+        var steps = Stm32DfuPlan.Plan(image, transferSize: 2048, FlashOptions.Default);
+
+        var leave = Assert.IsType<DfuStep.Leave>(steps[^1]);
+        Assert.Equal(0x08004000u, leave.JumpAddress);
+    }
+
+    [Fact]
+    public void Plan_emits_null_jump_address_when_all_segments_are_empty()
+    {
+        var image = FirmwareImage.FromSegments(new[]
+        {
+            new FirmwareSegment(0x08000000, System.Array.Empty<byte>()),
+        });
+
+        var steps = Stm32DfuPlan.Plan(image, transferSize: 2048, FlashOptions.Default);
+
+        var leave = Assert.IsType<DfuStep.Leave>(steps[^1]);
+        Assert.Null(leave.JumpAddress);
+    }
+
+    [Fact]
+    public void Plan_prefers_internal_flash_segment_over_auxiliary_low_address_segment()
+    {
+        var image = FirmwareImage.FromSegments(new[]
+        {
+            new FirmwareSegment(0x00200000, new byte[16]),
+            new FirmwareSegment(0x08000000, new byte[16]),
+            new FirmwareSegment(0x08010000, new byte[16]),
+        });
+
+        var steps = Stm32DfuPlan.Plan(image, transferSize: 2048, FlashOptions.Default);
+
+        var leave = Assert.IsType<DfuStep.Leave>(steps[^1]);
+        Assert.Equal(Stm32DfuPlan.FlashBase, leave.JumpAddress);
+    }
+
+    [Fact]
+    public void Plan_falls_back_to_lowest_non_empty_segment_when_all_are_below_flash_base()
+    {
+        var image = FirmwareImage.FromSegments(new[]
+        {
+            new FirmwareSegment(0x00210000, new byte[16]),
+            new FirmwareSegment(0x00200000, new byte[16]),
+        });
+
+        var steps = Stm32DfuPlan.Plan(image, transferSize: 2048, FlashOptions.Default);
+
+        var leave = Assert.IsType<DfuStep.Leave>(steps[^1]);
+        Assert.Equal(0x00200000u, leave.JumpAddress);
+    }
 }

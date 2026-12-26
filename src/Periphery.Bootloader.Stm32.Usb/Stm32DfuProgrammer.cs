@@ -24,7 +24,12 @@ namespace Periphery.Bootloader.Stm32.Usb;
 public sealed class Stm32DfuProgrammer : IFirmwareProgrammer
 {
     private const int FallbackTransferSize = 1024;
-    internal const int MaxStatusPolls = 100;
+
+    /// <summary>Elapsed-time ceiling while a device remains in <see cref="DfuState.DfuDnbusy"/>.</summary>
+    internal static readonly TimeSpan MaxBusyWait = TimeSpan.FromSeconds(30);
+
+    /// <summary>Consecutive zero-timeout <see cref="DfuState.DfuDnbusy"/> polls allowed before failing.</summary>
+    internal const int MaxZeroTimeoutPolls = 100;
 
     private readonly UsbDevice? _usb;            // null in unit tests (transport injected)
     private readonly IStm32DfuTransport _transport;
@@ -211,11 +216,14 @@ public sealed class Stm32DfuProgrammer : IFirmwareProgrammer
 
     // A DNLOAD does nothing until GETSTATUS triggers it; while the device reports dfuDNBUSY, wait
     // bwPollTimeout and poll GETSTATUS again until it leaves dfuDNBUSY or reports an error
-    // (AN3156 §5.1). Bounded so a stuck device fails loudly instead of looping forever.
+    // (AN3156 §5.1). Bounded by elapsed time (so slow 1 ms polls still succeed) plus a consecutive
+    // zero-timeout cap (so a stuck 0 ms spinner fails loudly instead of looping forever).
     private async Task DownloadAndWaitAsync(ushort blockNum, ReadOnlyMemory<byte> data, CancellationToken ct)
     {
         await _transport.DownloadAsync(blockNum, data, ct).ConfigureAwait(false);
 
+        long started = _timeProvider.GetTimestamp();
+        int zeroTimeoutPolls = 0;
         for (int poll = 1; ; poll++)
         {
             ct.ThrowIfCancellationRequested();
@@ -225,9 +233,26 @@ public sealed class Stm32DfuProgrammer : IFirmwareProgrammer
             if (status.State != DfuState.DfuDnbusy)
                 return;
 
-            if (poll >= MaxStatusPolls)
+            TimeSpan elapsed = _timeProvider.GetElapsedTime(started);
+            if (elapsed >= MaxBusyWait)
                 throw new Stm32DfuException(
-                    $"device stayed in dfuDNBUSY after {MaxStatusPolls} GETSTATUS polls (block {blockNum}).", status);
+                    $"device stayed in dfuDNBUSY for {elapsed} after {poll} GETSTATUS polls " +
+                    $"(limit {MaxBusyWait}, block {blockNum}).",
+                    status);
+
+            if (status.PollTimeout <= TimeSpan.Zero)
+            {
+                zeroTimeoutPolls++;
+                if (zeroTimeoutPolls >= MaxZeroTimeoutPolls)
+                    throw new Stm32DfuException(
+                        $"device stayed in dfuDNBUSY after {zeroTimeoutPolls} consecutive zero-timeout " +
+                        $"GETSTATUS polls (block {blockNum}).",
+                        status);
+            }
+            else
+            {
+                zeroTimeoutPolls = 0;
+            }
 
             await Task.Delay(status.PollTimeout, _timeProvider, ct).ConfigureAwait(false);
         }
