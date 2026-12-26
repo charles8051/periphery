@@ -389,14 +389,8 @@ public sealed partial class CameraSession : IAsyncDisposable
     public async Task StopCaptureAsync(CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed), this);
-        int mode = Volatile.Read(ref _captureMode);
-        if (mode == 0) return;
-        if (mode != 2)
-            throw new InvalidOperationException(
-                "Cannot call StopCaptureAsync while a CaptureAsync stream is active. Cancel the CaptureAsync enumeration instead.");
-
-        long generation = Volatile.Read(ref _captureGeneration);
-        await StopProducerAsync(expectedMode: 2, expectedGeneration: generation).ConfigureAwait(false);
+        await StopProducerAsync(expectedMode: 2, expectedGeneration: null, throwIfWrongMode: true)
+            .ConfigureAwait(false);
     }
 
     internal long CaptureGeneration => Volatile.Read(ref _captureGeneration);
@@ -742,7 +736,10 @@ public sealed partial class CameraSession : IAsyncDisposable
             LogFrameDropped(_logger, dropped, Options.ExhaustionPolicy, _pool.OutstandingLeases);
     }
 
-    internal async Task StopProducerAsync(int? expectedMode = null, long? expectedGeneration = null)
+    internal async Task StopProducerAsync(
+        int? expectedMode = null,
+        long? expectedGeneration = null,
+        bool throwIfWrongMode = false)
     {
         // _stopLock serialises this method against (a) the other stop callers —
         // CaptureAsync's finally (producer-driven), DisposeAsync and
@@ -754,8 +751,21 @@ public sealed partial class CameraSession : IAsyncDisposable
         await _stopLock.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (expectedMode is int mode && Volatile.Read(ref _captureMode) != mode)
-                return;
+            int currentMode = Volatile.Read(ref _captureMode);
+            if (expectedMode is int mode)
+            {
+                if (currentMode == 0)
+                    return;
+
+                if (currentMode != mode)
+                {
+                    if (throwIfWrongMode)
+                        throw new InvalidOperationException(
+                            "Cannot call StopCaptureAsync while a CaptureAsync stream is active. Cancel the CaptureAsync enumeration instead.");
+                    return;
+                }
+            }
+
             if (expectedGeneration is long gen && Volatile.Read(ref _captureGeneration) != gen)
                 return;
 
