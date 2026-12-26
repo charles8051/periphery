@@ -82,4 +82,34 @@ public class Stm32DfuPlanTests
         Assert.DoesNotContain(steps, s => s is DfuStep.MassErase);
         Assert.DoesNotContain(steps, s => s is DfuStep.Leave);
     }
+
+    [Fact]
+    public void Plan_accepts_segment_filling_all_valid_ushort_block_numbers()
+    {
+        var image = FirmwareImage.FromBytes(0x08000000, new byte[Stm32DfuPlan.MaxBlocksPerSegment]);
+
+        var steps = Stm32DfuPlan.Plan(
+            image,
+            transferSize: 1,
+            FlashOptions.Default with { Erase = EraseMode.None, Verify = false, LeaveAfterFlash = false });
+
+        var writes = steps.OfType<DfuStep.WriteBlock>().ToArray();
+        Assert.Equal(Stm32DfuPlan.MaxBlocksPerSegment, writes.Length);
+        Assert.Equal((ushort)2, writes[0].BlockNum);
+        Assert.Equal(ushort.MaxValue, writes[^1].BlockNum);
+    }
+
+    [Fact]
+    public void Plan_rejects_segment_whose_block_count_overflows_ushort()
+    {
+        var image = FirmwareImage.FromBytes(0x08000000, new byte[Stm32DfuPlan.MaxBlocksPerSegment + 1]);
+
+        var ex = Assert.Throws<Stm32DfuException>(() =>
+            Stm32DfuPlan.Plan(
+                image,
+                transferSize: 1,
+                FlashOptions.Default with { Erase = EraseMode.None, Verify = false, LeaveAfterFlash = false }));
+
+        Assert.Contains("wBlockNum", ex.Message);
+    }
 }

@@ -19,6 +19,14 @@ namespace Periphery.Bootloader.Stm32.Usb;
 /// </remarks>
 internal static class Stm32DfuPlan
 {
+    private const ushort FirstDataBlock = 2; // wBlockNum 0/1 are reserved; data blocks start at 2 (AN3156 §5.1)
+
+    /// <summary>
+    /// Maximum data blocks per segment so <c>wBlockNum</c> stays within <see cref="ushort"/>
+    /// (blocks <c>2..65535</c> inclusive).
+    /// </summary>
+    internal const int MaxBlocksPerSegment = ushort.MaxValue - FirstDataBlock + 1;
+
     public static ImmutableArray<DfuStep> Plan(FirmwareImage image, int transferSize, FlashOptions options)
     {
         ArgumentNullException.ThrowIfNull(image);
@@ -35,16 +43,21 @@ internal static class Stm32DfuPlan
             if (segment.Data.Length == 0)
                 continue;
 
+            long blockCount = ((long)segment.Data.Length + transferSize - 1) / transferSize;
+            if (blockCount > MaxBlocksPerSegment)
+                throw new Stm32DfuException(
+                    $"segment at 0x{segment.Address:X8} requires {blockCount} blocks at transfer size " +
+                    $"{transferSize}, exceeding the DFU wBlockNum limit of {MaxBlocksPerSegment} blocks.");
+
             // Each segment is written at its own absolute address (Intel HEX carries them; a
             // raw binary was placed at its base when loaded). The planner never overrides them.
             steps.Add(new DfuStep.SetAddress(segment.Address));
 
-            ushort block = 2; // wBlockNum 0/1 are reserved; data blocks start at 2 (AN3156 §5.1)
-            for (int offset = 0; offset < segment.Data.Length; offset += transferSize)
+            int blockIndex = 0;
+            for (int offset = 0; offset < segment.Data.Length; offset += transferSize, blockIndex++)
             {
                 int length = Math.Min(transferSize, segment.Data.Length - offset);
-                steps.Add(new DfuStep.WriteBlock(block, segment.Data.Slice(offset, length)));
-                block++;
+                steps.Add(new DfuStep.WriteBlock((ushort)(FirstDataBlock + blockIndex), segment.Data.Slice(offset, length)));
             }
         }
 
