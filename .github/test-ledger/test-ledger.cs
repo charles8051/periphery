@@ -123,7 +123,7 @@ static class Core
     public static bool HasOpaqueImport(string xml) =>
         Regex
             .Matches(Regex.Replace(xml, "<!--.*?-->", "", RegexOptions.Singleline), @"<Import\s[^>]*?Project\s*=\s*(?:""([^""]*)""|'([^']*)')")
-            .Any(m => !Regex.IsMatch(m.Groups[1].Value + m.Groups[2].Value, @"\.(props|targets)\b", RegexOptions.IgnoreCase));
+            .Any(m => !Regex.IsMatch(m.Groups[1].Value + m.Groups[2].Value, @"\.(props|targets)(?![\w.])", RegexOptions.IgnoreCase));
 
     // Files that MSBuild, NuGet or the compiler picks up from a project's folder and every folder above it.
     public static bool IsBuildFile(string path) =>
@@ -220,7 +220,7 @@ record Repository(
         var refs = new Dictionary<string, IReadOnlyList<string>>();
         // References from a shared build file resolve against each importing project, so do not guess which.
         var shared = blobs
-            .Keys.Where(f => f.EndsWith(".props") || f.EndsWith(".targets"))
+            .Keys.Where(f => Regex.IsMatch(f, @"\.(props|targets)$", RegexOptions.IgnoreCase))
             .Select(read)
             .Any(xml => xml.Contains("<ProjectReference") || Core.HasOpaqueImport(xml));
         var unresolved = new HashSet<string>();
@@ -551,6 +551,7 @@ static class SelfTest
 
         Check(Core.Matches("**/*.md", "README.md") && Core.Matches("**/*.md", "a/b/c.md") && !Core.Matches("*.md", "a/b.md"), "globs");
         Check(Core.HasOpaqueImport("""<Import Project="..\shared.projitems" Label="Shared" />"""), "an import of another kind is opaque");
+        Check(Core.HasOpaqueImport("""<Import Project="a.props.xml" />"""), "only the last extension counts");
         Check(
             !Core.HasOpaqueImport("""<Import Project="$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)../'))" />"""),
             "importing the build file above is not opaque"
