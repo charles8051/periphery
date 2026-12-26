@@ -117,10 +117,20 @@ public sealed class DeviceWatcher : IAsyncDisposable
     // lock-free.
     private readonly object _ledgerLock = new();
     private WatcherLedger _ledger = WatcherLedger.Initial;
-    private readonly Queue<QueuedEffect> _effectQueue = new();
+    private readonly Queue<QueuedItem> _effectQueue = new();
     private bool _drainingEffects;
 
-    private readonly record struct QueuedEffect(WatcherEffect Effect, bool? WatcherMatchOverride = null);
+    private readonly record struct QueuedItem(
+        WatcherEffect? Effect,
+        bool? WatcherMatchOverride,
+        DeviceInfo? AfterAppearedDevice)
+    {
+        public static QueuedItem ForEffect(WatcherEffect effect, bool? watcherMatchOverride = null)
+            => new(effect, watcherMatchOverride, null);
+
+        public static QueuedItem AfterAppeared(DeviceInfo device)
+            => new(null, null, device);
+    }
 
     private IDeviceMonitorProvider? _provider;
     private int _appearedEventCount;
@@ -177,7 +187,7 @@ public sealed class DeviceWatcher : IAsyncDisposable
                 return effects;
 
             foreach (var effect in effects)
-                _effectQueue.Enqueue(new QueuedEffect(effect, watcherMatchOverride));
+                _effectQueue.Enqueue(QueuedItem.ForEffect(effect, watcherMatchOverride));
 
             if (_drainingEffects)
                 return effects;
@@ -196,7 +206,7 @@ public sealed class DeviceWatcher : IAsyncDisposable
         {
             while (true)
             {
-                QueuedEffect next;
+                QueuedItem next;
                 lock (_ledgerLock)
                 {
                     if (_effectQueue.Count == 0)
@@ -209,17 +219,29 @@ public sealed class DeviceWatcher : IAsyncDisposable
                     next = _effectQueue.Dequeue();
                 }
 
-                try
+                if (next.AfterAppearedDevice is { } appearedDevice)
                 {
-                    ExecuteEffect(next.Effect, next.WatcherMatchOverride);
+                    // Re-check presence and activity after the public Appeared raise
+                    // ran consumer code (#201). Executed directly inside the drain so
+                    // the check runs strictly after RaiseAppeared rather than when
+                    // OnProviderAppeared queued it behind another active drainer.
+                    var afterEffects = StepLedger(new LiveAppearedAfterRaise(appearedDevice));
+                    if (afterEffects.IsEmpty)
+                    {
+                        _logger.LogDebug(
+                            "Fan-out skipped, the device left during its own Appeared raise: {DeviceId} ({DeviceName})",
+                            appearedDevice.Id, appearedDevice.Name ?? "(unnamed)");
+                        continue;
+                    }
+
+                    foreach (var effect in afterEffects)
+                    {
+                        ExecuteEffectIsolated(effect, watcherMatchOverride: null);
+                    }
+                    continue;
                 }
-                catch (Exception ex)
-                {
-                    _logger.LogError(
-                        ex,
-                        "Unhandled exception while executing watcher effect {EffectType}",
-                        next.Effect.GetType().Name);
-                }
+
+                ExecuteEffectIsolated(next.Effect!, next.WatcherMatchOverride);
             }
         }
         finally
@@ -231,6 +253,21 @@ public sealed class DeviceWatcher : IAsyncDisposable
                     _drainingEffects = false;
                 }
             }
+        }
+    }
+
+    private void ExecuteEffectIsolated(WatcherEffect effect, bool? watcherMatchOverride)
+    {
+        try
+        {
+            ExecuteEffect(effect, watcherMatchOverride);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(
+                ex,
+                "Unhandled exception while executing watcher effect {EffectType}",
+                effect.GetType().Name);
         }
     }
 
@@ -1365,19 +1402,28 @@ public sealed class DeviceWatcher : IAsyncDisposable
 
     private void OnProviderAppeared(object? sender, DeviceChangeEventArgs e)
     {
-        var seen = StepAndDrain(new LiveAppeared(e.Device));
-        if (seen.IsEmpty) return;
-
-        var device = ((RaiseAppeared)seen[0]).Device;
-
-        // Re-check presence and activity after the public raise ran consumer code (#201).
-        var afterEffects = StepAndDrain(new LiveAppearedAfterRaise(device));
-        if (afterEffects.IsEmpty)
+        lock (_ledgerLock)
         {
-            _logger.LogDebug(
-                "Fan-out skipped, the device left during its own Appeared raise: {DeviceId} ({DeviceName})",
-                device.Id, device.Name ?? "(unnamed)");
+            var step = WatcherLedger.Step(_ledger, new LiveAppeared(e.Device));
+            Volatile.Write(ref _ledger, step.Ledger);
+            if (step.Effects.IsEmpty)
+                return;
+
+            foreach (var effect in step.Effects)
+                _effectQueue.Enqueue(QueuedItem.ForEffect(effect));
+
+            // Queue the post-raise re-check immediately behind RaiseAppeared under
+            // the same lock so it runs strictly after RaiseAppeared executes, even
+            // when another thread is currently draining _effectQueue (#201).
+            _effectQueue.Enqueue(QueuedItem.AfterAppeared(((RaiseAppeared)step.Effects[0]).Device));
+
+            if (_drainingEffects)
+                return;
+
+            _drainingEffects = true;
         }
+
+        DrainEffects();
     }
 
     private void OnProviderActivated(object? sender, DeviceChangeEventArgs e)

@@ -267,6 +267,122 @@ public class DeviceWatcherThreadSafetyTests
     }
 
     [Fact]
+    public async Task QueuedAppeared_WhenDisappearedBeforeDrainResumes_SkipsTrackerFanOut()
+    {
+        // Hold the drain loop busy inside Activated for device A, then queue
+        // Appeared(B) followed by Disappeared(B) from a second thread. Because
+        // LiveAppearedAfterRaise runs inside DrainEffects strictly after
+        // RaiseAppeared(B), the tracker for B must never see Appeared or Activated.
+        var monitor = new FakeDeviceMonitorProvider();
+        await using var watcher = new DeviceWatcher(FakeDeviceProvider.Empty(), monitor);
+        var trackerB = watcher.AddTracker(f => f.WithId("USB\\B"), "B");
+        var deviceA = MakeDevice(id: "USB\\A", isActive: true);
+        var deviceB = MakeDevice(id: "USB\\B", isActive: false);
+
+        var enteredA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseA = new ManualResetEventSlim();
+        var trackerBAppeared = 0;
+        var trackerBActivated = 0;
+        trackerB.Appeared += (_, _) => Interlocked.Increment(ref trackerBAppeared);
+        trackerB.Activated += (_, _) => Interlocked.Increment(ref trackerBActivated);
+
+        var disappearedB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        watcher.Activated += (_, e) =>
+        {
+            if (e.Device.Id == "USB\\A")
+            {
+                enteredA.SetResult();
+                Assert.True(releaseA.Wait(TimeSpan.FromSeconds(10)));
+            }
+        };
+        watcher.Disappeared += (_, e) =>
+        {
+            if (e.Device.Id == "USB\\B")
+                disappearedB.SetResult();
+        };
+
+        await watcher.StartAsync();
+
+        var connectA = Task.Run(() => monitor.SimulateConnect(deviceA));
+        await enteredA.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        await Task.Run(() =>
+        {
+            monitor.SimulateConnect(deviceB);    // queues Appeared(B) + AfterAppeared(B)
+            monitor.SimulateDisconnect(deviceB); // queues Disappeared(B) and prunes cache
+        }).WaitAsync(TimeSpan.FromSeconds(10));
+
+        releaseA.Set();
+        await connectA.WaitAsync(TimeSpan.FromSeconds(10));
+        await disappearedB.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(0, trackerBAppeared);
+        Assert.Equal(0, trackerBActivated);
+        Assert.Equal(DeviceActivityStatus.Absent, trackerB.ActivityStatus);
+        Assert.False(trackerB.IsPresent);
+        Assert.False(trackerB.IsActive);
+    }
+
+    [Fact]
+    public async Task QueuedAppeared_WhenDisappearedInsideItsOwnAppearedHandler_SkipsTrackerFanOut()
+    {
+        // Hold the drain loop busy inside Activated for device A, then queue
+        // Appeared(B) from a second thread. When the drainer later raises Appeared(B),
+        // that handler itself fires Disappeared(B). The queued AfterAppeared(B)
+        // marker runs strictly after RaiseAppeared(B), observes B removed from the
+        // cache, and skips tracker fan-out.
+        var monitor = new FakeDeviceMonitorProvider();
+        await using var watcher = new DeviceWatcher(FakeDeviceProvider.Empty(), monitor);
+        var trackerB = watcher.AddTracker(f => f.WithId("USB\\B"), "B");
+        var deviceA = MakeDevice(id: "USB\\A", isActive: true);
+        var deviceB = MakeDevice(id: "USB\\B", isActive: false);
+
+        var enteredA = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var releaseA = new ManualResetEventSlim();
+        var trackerBAppeared = 0;
+        var trackerBActivated = 0;
+        trackerB.Appeared += (_, _) => Interlocked.Increment(ref trackerBAppeared);
+        trackerB.Activated += (_, _) => Interlocked.Increment(ref trackerBActivated);
+
+        var disappearedB = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        watcher.Activated += (_, e) =>
+        {
+            if (e.Device.Id == "USB\\A")
+            {
+                enteredA.SetResult();
+                Assert.True(releaseA.Wait(TimeSpan.FromSeconds(10)));
+            }
+        };
+        watcher.Appeared += (_, e) =>
+        {
+            if (e.Device.Id == "USB\\B")
+                monitor.SimulateDisconnect(deviceB);
+        };
+        watcher.Disappeared += (_, e) =>
+        {
+            if (e.Device.Id == "USB\\B")
+                disappearedB.SetResult();
+        };
+
+        await watcher.StartAsync();
+
+        var connectA = Task.Run(() => monitor.SimulateConnect(deviceA));
+        await enteredA.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        await Task.Run(() => monitor.SimulateConnect(deviceB)).WaitAsync(TimeSpan.FromSeconds(10));
+
+        releaseA.Set();
+        await connectA.WaitAsync(TimeSpan.FromSeconds(10));
+        await disappearedB.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(0, trackerBAppeared);
+        Assert.Equal(0, trackerBActivated);
+        Assert.Equal(DeviceActivityStatus.Absent, trackerB.ActivityStatus);
+        Assert.False(trackerB.IsPresent);
+        Assert.False(trackerB.IsActive);
+    }
+
+    [Fact]
     public async Task StressTest_ManyWatchers_ConcurrentOperations()
     {
         var watchers = Enumerable.Range(0, 3)
